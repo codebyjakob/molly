@@ -1,0 +1,347 @@
+"""Mimi neural audio codec (24 kHz <-> 12.5 Hz x 8..32 codebooks of 2048), inference only.
+
+Architecture: causal SEANet conv encoder (hop 960, 25 Hz) -> 8-layer transformer -> learnt
+stride-2 conv to 12.5 Hz -> split RVQ (1 semantic + N acoustic codebooks), mirrored for decoding.
+Every conv is causal and supports chunked streaming, so `encode` / `decode` work both on whole
+files and frame by frame inside `with mimi.streaming(batch_size):`.
+"""
+
+from __future__ import annotations
+
+import math
+from contextlib import contextmanager
+from dataclasses import dataclass
+
+import torch
+import torch.nn.functional as F
+from torch import Tensor, nn
+
+from .config import FRAME_RATE, SAMPLE_RATE, TransformerConfig
+from .modules.transformer import KVState, Transformer
+
+
+# ----------------------------------------------------------------------------- streaming convs
+class StreamingConv1d(nn.Module):
+    """Causal Conv1d. Offline: left pad + right pad to a full last window. Streaming: keeps the
+    samples the next chunk still needs, and pads only once at the very start."""
+
+    def __init__(
+        self,
+        cin,
+        cout,
+        kernel_size,
+        stride=1,
+        dilation=1,
+        groups=1,
+        bias=True,
+        pad_mode="constant",
+    ):
+        super().__init__()
+        self.conv = nn.Conv1d(
+            cin, cout, kernel_size, stride, dilation=dilation, groups=groups, bias=bias
+        )
+        self.stride = stride
+        self.kernel = (kernel_size - 1) * dilation + 1  # effective kernel size
+        self.padding = self.kernel - stride
+        self.pad_mode = pad_mode
+        self._buffer: Tensor | None = None
+        self._streaming = False
+
+    def reset(self) -> None:
+        self._buffer = None
+
+    def forward(self, x: Tensor) -> Tensor:
+        if not self._streaming:
+            length = x.shape[-1]
+            n_frames = (length - self.kernel + self.padding) / self.stride + 1
+            ideal = (math.ceil(n_frames) - 1) * self.stride + (
+                self.kernel - self.padding
+            )
+            return self.conv(
+                F.pad(x, (self.padding, ideal - length), mode=self.pad_mode)
+            )
+        if self._buffer is None:
+            x = F.pad(x, (self.padding, 0), mode=self.pad_mode)
+        else:
+            x = torch.cat((self._buffer, x), dim=-1)
+        n_frames = max(0, (x.shape[-1] - self.kernel) // self.stride + 1)
+        self._buffer = x[..., n_frames * self.stride :]
+        if n_frames == 0:
+            return x.new_empty(x.shape[0], self.conv.out_channels, 0)
+        return self.conv(x[..., : (n_frames - 1) * self.stride + self.kernel])
+
+
+class StreamingConvTranspose1d(nn.Module):
+    """Causal ConvTranspose1d; the `kernel - stride` right overlap is carried to the next chunk."""
+
+    def __init__(self, cin, cout, kernel_size, stride=1, groups=1, bias=True):
+        super().__init__()
+        self.convtr = nn.ConvTranspose1d(
+            cin, cout, kernel_size, stride, groups=groups, bias=bias
+        )
+        self.overlap = kernel_size - stride
+        self._partial: Tensor | None = None
+        self._streaming = False
+
+    def reset(self) -> None:
+        self._partial = None
+
+    def forward(self, x: Tensor) -> Tensor:
+        y = self.convtr(x)
+        if not self._streaming:
+            return y[..., : y.shape[-1] - self.overlap]
+        if self._partial is not None:
+            n = self._partial.shape[-1]
+            carry = (
+                self._partial
+                if self.convtr.bias is None
+                else self._partial - self.convtr.bias[:, None]
+            )
+            y = torch.cat((y[..., :n] + carry, y[..., n:]), dim=-1)
+        self._partial = y[..., y.shape[-1] - self.overlap :]
+        return y[..., : y.shape[-1] - self.overlap]
+
+
+# ------------------------------------------------------------------------------------- SEANet
+class ResBlock(nn.Module):
+    def __init__(self, dim: int, kernel: int, dilation: int, compress: int = 2):
+        super().__init__()
+        hidden = dim // compress
+        self.block = nn.Sequential(
+            nn.ELU(),
+            StreamingConv1d(dim, hidden, kernel, dilation=dilation),
+            nn.ELU(),
+            StreamingConv1d(hidden, dim, 1),
+        )  # indices 1 / 3 match the reference checkpoint keys
+
+    def forward(self, x: Tensor) -> Tensor:
+        return x + self.block(
+            x
+        )  # stride-1 causal convs keep the length, also when streaming
+
+
+@dataclass(frozen=True)
+class SEANetConfig:
+    channels: int = 1
+    dimension: int = 512
+    n_filters: int = 64
+    ratios: tuple[int, ...] = (
+        8,
+        6,
+        5,
+        4,
+    )  # decoder order; the encoder uses the reverse
+    kernel_size: int = 7
+    last_kernel_size: int = 3
+    residual_kernel_size: int = 3
+    n_residual_layers: int = 1
+    dilation_base: int = 2
+    compress: int = 2
+
+    @property
+    def hop_length(self) -> int:
+        return math.prod(self.ratios)
+
+
+class SEANet(nn.Module):
+    """Holds the conv stack as `.model` (the reference checkpoint's key prefix)."""
+
+    def __init__(self, layers: list[nn.Module]):
+        super().__init__()
+        self.model = nn.Sequential(*layers)
+
+    def forward(self, x: Tensor) -> Tensor:
+        return self.model(x)
+
+
+def seanet_encoder(c: SEANetConfig) -> SEANet:
+    layers: list[nn.Module] = [StreamingConv1d(c.channels, c.n_filters, c.kernel_size)]
+    mult = 1
+    for ratio in reversed(c.ratios):
+        dim = mult * c.n_filters
+        layers += [
+            ResBlock(dim, c.residual_kernel_size, c.dilation_base**j, c.compress)
+            for j in range(c.n_residual_layers)
+        ]
+        layers += [nn.ELU(), StreamingConv1d(dim, 2 * dim, 2 * ratio, stride=ratio)]
+        mult *= 2
+    layers += [
+        nn.ELU(),
+        StreamingConv1d(mult * c.n_filters, c.dimension, c.last_kernel_size),
+    ]
+    return SEANet(layers)
+
+
+def seanet_decoder(c: SEANetConfig) -> SEANet:
+    mult = 2 ** len(c.ratios)
+    layers: list[nn.Module] = [
+        StreamingConv1d(c.dimension, mult * c.n_filters, c.kernel_size)
+    ]
+    for ratio in c.ratios:
+        dim = mult * c.n_filters
+        layers += [
+            nn.ELU(),
+            StreamingConvTranspose1d(dim, dim // 2, 2 * ratio, stride=ratio),
+        ]
+        layers += [
+            ResBlock(dim // 2, c.residual_kernel_size, c.dilation_base**j, c.compress)
+            for j in range(c.n_residual_layers)
+        ]
+        mult //= 2
+    layers += [nn.ELU(), StreamingConv1d(c.n_filters, c.channels, c.last_kernel_size)]
+    return SEANet(layers)
+
+
+# ------------------------------------------------------------------------------------ quantizer
+class RVQ(nn.Module):
+    """Residual VQ with input/output projections; codebooks are fixed (inference only)."""
+
+    def __init__(self, n_q: int, bins: int, dim: int, io_dim: int):
+        super().__init__()
+        self.input_proj = nn.Linear(io_dim, dim, bias=False)
+        self.output_proj = nn.Linear(dim, io_dim, bias=False)
+        self.register_buffer("codebooks", torch.zeros(n_q, bins, dim))
+
+    def encode(self, x: Tensor, n_q: int) -> Tensor:
+        """`x[B, T, io_dim] -> codes[B, n_q, T]` (nearest centroid, residual, in float32)."""
+        residual = self.input_proj(x).float()
+        codes = []
+        for cb in self.codebooks[:n_q].float():
+            # argmin ||r - c||^2 == argmin (||c||^2 - 2 r.c); one GEMM per level.
+            idx = (cb.square().sum(-1) - 2 * residual @ cb.T).argmin(-1)
+            residual = residual - F.embedding(idx, cb)
+            codes.append(idx)
+        return torch.stack(codes, dim=1)
+
+    def decode(self, codes: Tensor) -> Tensor:
+        """`codes[B, K, T] -> [B, T, io_dim]`."""
+        q = sum(
+            F.embedding(codes[:, i], self.codebooks[i]) for i in range(codes.shape[1])
+        )
+        return self.output_proj(q)
+
+
+class SplitRVQ(nn.Module):
+    """1 semantic codebook + `n_q - 1` acoustic codebooks, quantizing the same input independently."""
+
+    def __init__(
+        self, n_q: int = 32, bins: int = 2048, dim: int = 256, io_dim: int = 512
+    ):
+        super().__init__()
+        self.first = RVQ(1, bins, dim, io_dim)
+        self.rest = RVQ(n_q - 1, bins, dim, io_dim)
+
+    def encode(self, x: Tensor, n_q: int) -> Tensor:
+        codes = self.first.encode(x, 1)
+        return (
+            torch.cat((codes, self.rest.encode(x, n_q - 1)), dim=1)
+            if n_q > 1
+            else codes
+        )
+
+    def decode(self, codes: Tensor) -> Tensor:
+        out = self.first.decode(codes[:, :1])
+        return out + self.rest.decode(codes[:, 1:]) if codes.shape[1] > 1 else out
+
+
+# ----------------------------------------------------------------------------------------- Mimi
+def _mimi_transformer() -> TransformerConfig:
+    return TransformerConfig(
+        dim=512,
+        num_heads=8,
+        num_layers=8,
+        ffn_hidden=2048,
+        ffn="gelu",
+        norm="layer_norm",
+        norm_eps=1e-5,
+        layer_scale=0.01,
+        context=250,
+    )
+
+
+class Mimi(nn.Module):
+    sample_rate = SAMPLE_RATE
+    frame_rate = FRAME_RATE
+
+    def __init__(
+        self,
+        seanet: SEANetConfig = SEANetConfig(),
+        n_q: int = 32,
+        num_codebooks: int = 8,
+    ):
+        super().__init__()
+        dim = seanet.dimension
+        self.encoder = seanet_encoder(seanet)
+        self.encoder_transformer = Transformer(_mimi_transformer())
+        self.downsample = StreamingConv1d(
+            dim, dim, 4, stride=2, bias=False, pad_mode="replicate"
+        )
+        self.quantizer = SplitRVQ(n_q=n_q, io_dim=dim)
+        self.upsample = StreamingConvTranspose1d(
+            dim, dim, 4, stride=2, groups=dim, bias=False
+        )
+        self.decoder_transformer = Transformer(_mimi_transformer())
+        self.decoder = seanet_decoder(seanet)
+        self.num_codebooks = num_codebooks
+        self.frame_size = int(SAMPLE_RATE / FRAME_RATE)
+        self._states: tuple[KVState, KVState] | None = None
+
+    # -- offline + streaming API --------------------------------------------------------------
+    def encode(self, wav: Tensor, num_codebooks: int | None = None) -> Tensor:
+        """`wav[B, 1, N]` (24 kHz) -> `codes[B, K, ceil(N / 1920)]`."""
+        emb = self.encoder(wav).transpose(1, 2)
+        emb = self._run_transformer(self.encoder_transformer, emb, 0)
+        emb = self.downsample(emb.transpose(1, 2)).transpose(1, 2)
+        return self.quantizer.encode(emb, num_codebooks or self.num_codebooks)
+
+    def decode(self, codes: Tensor) -> Tensor:
+        """`codes[B, K, T]` -> `wav[B, 1, T * 1920]`."""
+        emb = self.upsample(self.quantizer.decode(codes).transpose(1, 2)).transpose(
+            1, 2
+        )
+        emb = self._run_transformer(self.decoder_transformer, emb, 1)
+        return self.decoder(emb.transpose(1, 2))
+
+    def _run_transformer(self, tr: Transformer, x: Tensor, which: int) -> Tensor:
+        if self._states is None:
+            return tr(x)
+        return tr.step(x, self._states[which]) if x.shape[1] else x
+
+    # -- streaming ----------------------------------------------------------------------------
+    @contextmanager
+    def streaming(self, batch_size: int = 1):
+        """Chunked mode: feed multiples of `frame_size` samples to `encode`, frames to `decode`."""
+        self.start_streaming(batch_size)
+        try:
+            yield self
+        finally:
+            self.stop_streaming()
+
+    def start_streaming(self, batch_size: int = 1) -> None:
+        self._states = (
+            self.encoder_transformer.init_state(batch_size),
+            self.decoder_transformer.init_state(batch_size),
+        )
+        for m in self._convs():
+            m._streaming = True
+        self.reset_streaming()
+
+    def reset_streaming(self) -> None:
+        for m in self._convs():
+            m.reset()
+        if self._states is not None:
+            for s in self._states:
+                s.reset()
+
+    def stop_streaming(self) -> None:
+        self.reset_streaming()
+        for m in self._convs():
+            m._streaming = False
+        self._states = None
+
+    def _convs(self):
+        return (
+            m
+            for m in self.modules()
+            if isinstance(m, (StreamingConv1d, StreamingConvTranspose1d))
+        )
