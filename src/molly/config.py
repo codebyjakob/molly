@@ -1,19 +1,19 @@
 """Configurations, stream layout and special token ids for Moshi / PersonaPlex.
 
-Stream layout of the multi-stream token grid ``codes[B, K, T]`` with ``K = 1 + n_q``:
+Stream layout of the multi-stream token grid `codes[B, K, T]` with `K = 1 + n_q`:
 
     index 0        agent text (inner monologue)
     index 1 .. 8   agent audio, Mimi codebooks 0..7 (codebook 0 is semantic)
     index 9 .. 16  user audio, Mimi codebooks 0..7
 
-The grid is *aligned*: column ``t`` holds everything that happens during the 80 ms frame ``t``.
+The grid is *aligned*: column `t` holds everything that happens during the 80 ms frame `t`.
 The acoustic delays are applied inside the model, never by the caller.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
-from typing import Literal
+from dataclasses import asdict, dataclass, field, replace
+from typing import Any, Literal
 
 SAMPLE_RATE = 24_000
 FRAME_RATE = 12.5
@@ -43,9 +43,7 @@ class TransformerConfig:
     layer_scale: float | None = None
     rope: bool = True
     max_period: float = 10_000.0
-    context: int | None = (
-        None  # causal attention window, in positions; None = unbounded
-    )
+    context: int | None = None  # causal attention window, in positions; None = unbounded
 
     @property
     def head_dim(self) -> int:
@@ -54,16 +52,12 @@ class TransformerConfig:
 
 def _temporal_default() -> TransformerConfig:
     # Helium-7B backbone: SwiGLU hidden = 2/3 * int(4.125 * 4096) = 11264.
-    return TransformerConfig(
-        dim=4096, num_heads=32, num_layers=32, ffn_hidden=11264, context=3000
-    )
+    return TransformerConfig(dim=4096, num_heads=32, num_layers=32, ffn_hidden=11264, context=3000)
 
 
 def _depth_default() -> TransformerConfig:
     # Depformer: one weight set per codebook step, no positional embedding, hidden 2/3 * 4224.
-    return TransformerConfig(
-        dim=1024, num_heads=16, num_layers=6, ffn_hidden=2816, rope=False
-    )
+    return TransformerConfig(dim=1024, num_heads=16, num_layers=6, ffn_hidden=2816, rope=False)
 
 
 def _personaplex_delays() -> tuple[int, ...]:
@@ -84,9 +78,7 @@ class LMConfig:
 
     def __post_init__(self) -> None:
         if len(self.delays) != self.num_streams:
-            raise ValueError(
-                f"expected {self.num_streams} delays, got {len(self.delays)}"
-            )
+            raise ValueError(f"expected {self.num_streams} delays, got {len(self.delays)}")
         if not 1 <= self.dep_q <= self.n_q:
             raise ValueError("dep_q must be in [1, n_q]")
         if self.n_q % 2:
@@ -105,12 +97,9 @@ class LMConfig:
         return max(self.delays)
 
     @property
-    def text_initial_token(self) -> int:
-        return self.text_card
-
-    @property
-    def audio_initial_token(self) -> int:
-        return self.card
+    def initial_tokens(self) -> tuple[int, ...]:
+        """Per-stream token read before a stream starts (one past each vocabulary)."""
+        return (self.text_card, *(self.card,) * self.n_q)
 
     @property
     def agent_streams(self) -> range:
@@ -119,6 +108,18 @@ class LMConfig:
     @property
     def user_streams(self) -> range:
         return range(1 + self.codebooks_per_speaker, self.num_streams)
+
+    # -- serialization (stored in checkpoints) --------------------------------------------------
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> LMConfig:
+        d = dict(d)
+        d["delays"] = tuple(d["delays"])
+        d["temporal"] = TransformerConfig(**d["temporal"])
+        d["depth"] = TransformerConfig(**d["depth"])
+        return cls(**d)
 
 
 def personaplex_7b(dep_q: int = 16) -> LMConfig:
@@ -136,3 +137,16 @@ def moshiko_7b() -> LMConfig:
     To initialise a 16-step duplex model from Moshiko, load it with `personaplex_7b()` instead.
     """
     return replace(LMConfig(), dep_q=8)
+
+
+def tiny(dep_q: int = 16) -> LMConfig:
+    """~100M-parameter duplex model with the PersonaPlex stream layout and vocabularies, for
+    training from scratch, ablations and fast end-to-end tests on a single consumer GPU."""
+    return LMConfig(
+        dep_q=dep_q,
+        temporal=TransformerConfig(dim=512, num_heads=8, num_layers=8, ffn_hidden=1408, context=3000),
+        depth=TransformerConfig(dim=256, num_heads=4, num_layers=2, ffn_hidden=704, rope=False),
+    )
+
+
+PRESETS = {"personaplex_7b": personaplex_7b, "moshiko_7b": moshiko_7b, "tiny": tiny}

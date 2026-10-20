@@ -13,10 +13,11 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
+import numpy as np
 import torch
 from torch import Tensor
 
-from .config import FRAME_RATE, TEXT_PAD
+from .config import FRAME_RATE, SAMPLE_RATE, TEXT_PAD
 
 # Mimi codes (8 codebooks) of one frame of digital silence / of a 440 Hz sine, from PersonaPlex.
 SILENCE_TOKENS = (948, 243, 1178, 546, 1736, 1030, 1978, 2008)
@@ -42,9 +43,7 @@ def _const(tokens: Sequence[int], n: int) -> Tensor:
 def voice_segment(voice_codes: Tensor) -> Tensor:
     """`voice_codes[8, V]`: Mimi codes of the (loudness-normalised) voice sample."""
     v = voice_codes.shape[-1]
-    return _segment(
-        torch.full((v,), TEXT_PAD), voice_codes.long().cpu(), _const(SINE_TOKENS, v)
-    )
+    return _segment(torch.full((v,), TEXT_PAD), voice_codes.long().cpu(), _const(SINE_TOKENS, v))
 
 
 def text_segment(text_tokens: Sequence[int]) -> Tensor:
@@ -58,9 +57,7 @@ def text_segment(text_tokens: Sequence[int]) -> Tensor:
 
 
 def spacer_segment(n: int = SPACER_FRAMES) -> Tensor:
-    return _segment(
-        torch.full((n,), TEXT_PAD), _const(SILENCE_TOKENS, n), _const(SINE_TOKENS, n)
-    )
+    return _segment(torch.full((n,), TEXT_PAD), _const(SILENCE_TOKENS, n), _const(SINE_TOKENS, n))
 
 
 def build_system_prompt(
@@ -78,15 +75,21 @@ def build_system_prompt(
     if text_tokens:
         parts += [text_segment(text_tokens), spacer_segment(spacer_frames)]
     if not parts:
-        return torch.empty(17, 0, dtype=torch.long)
+        return torch.empty(1 + len(SILENCE_TOKENS) + len(SINE_TOKENS), 0, dtype=torch.long)
     return torch.cat(parts, dim=1)
 
 
-def normalize_loudness(wav, sample_rate: int, target_lufs: float = -24.0):
-    """ITU-R BS.1770 loudness normalisation of a mono numpy waveform (PersonaPlex uses -24 LUFS)."""
-    import pyloudnorm  # optional dependency: `pip install sva[audio]`
+def normalize_loudness(wav: np.ndarray, sample_rate: int, target_lufs: float = -24.0) -> np.ndarray:
+    """ITU-R BS.1770 loudness normalisation of a mono waveform (PersonaPlex uses -24 LUFS)."""
+    import pyloudnorm  # optional dependency: `pip install molly[audio]`
 
     meter = pyloudnorm.Meter(sample_rate)
-    return pyloudnorm.normalize.loudness(
-        wav, meter.integrated_loudness(wav), target_lufs
-    )
+    return pyloudnorm.normalize.loudness(wav, meter.integrated_loudness(wav), target_lufs)
+
+
+@torch.no_grad()
+def encode_voice(mimi, wav: np.ndarray) -> Tensor:
+    """Mimi codes `[8, V]` (CPU) of a 24 kHz mono voice sample, loudness-normalised to -24 LUFS."""
+    wav = normalize_loudness(wav.astype(np.float64), SAMPLE_RATE).astype(np.float32)
+    x = torch.from_numpy(wav).to(mimi.device).view(1, 1, -1)
+    return mimi.encode(x)[0].cpu()  # voice samples are short: a single offline pass

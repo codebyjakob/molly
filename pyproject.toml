@@ -1,5 +1,5 @@
 [project]
-name = "sva"
+name = "molly"
 version = "0.1.0"
 description = "Clean, efficient re-implementation of the Moshi / PersonaPlex full-duplex speech model"
 readme = "README.md"
@@ -11,14 +11,35 @@ dependencies = [
   "safetensors>=0.6.0",
   "sentencepiece>=0.2.1",
   "torch>=2.9.0",
+  "tqdm>=4.67.0",
 ]
 
 [project.optional-dependencies]
-audio = ["pyloudnorm>=0.1.1", "soundfile>=0.13.1", "soxr>=1.0.0"]
+audio = ["pyloudnorm>=0.1.1", "sounddevice>=0.5.0", "soundfile>=0.13.1", "soxr>=1.0.0"]
 
 [project.scripts]
-sva = "sva:main"
+molly = "molly:main"
+
+[dependency-groups]
+dev = ["ruff>=0.16.0"]
 
 [build-system]
 requires = ["uv_build>=0.12.7,<0.13.0"]
 build-backend = "uv_build"
+
+[tool.ruff]
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM"]
+ignore = ["E731", "SIM300"]
+
+[tool.ruff.lint.flake8-bugbear]
+# Frozen config dataclasses are safe argument defaults.
+extend-immutable-calls = [
+  "molly.lora.LoRAConfig",
+  "molly.loss.LossWeights",
+  "molly.mimi.SEANetConfig",
+  "molly.quant.QuantConfig",
+  "molly.sampling.SamplingConfig",
+]

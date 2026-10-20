@@ -1,0 +1,214 @@
+"""`molly` command line: live (voice chat), chat (offline), prepare, train, quantize, export."""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import json
+import os
+import types
+import typing
+from pathlib import Path
+
+DEFAULT_ROLE = "You are a wise and friendly teacher. Answer questions or provide advice in a clear and engaging way."
+
+
+def _gpu_memory_gb(device: str) -> float:
+    import torch
+
+    if not device.startswith("cuda") or not torch.cuda.is_available():
+        return float("inf")
+    return torch.cuda.get_device_properties(torch.device(device)).total_memory / 2**30
+
+
+def _quant_for(args) -> object | None:
+    """int4 when asked, or automatically when the dense model would not fit (< 24 GB)."""
+    from .quant import QuantConfig
+
+    want = args.quant == "int4" or (args.quant == "auto" and _gpu_memory_gb(args.device) < 24)
+    return QuantConfig() if want else None
+
+
+# ----------------------------------------------------------------------------------- commands
+def _start_chat(args, max_frames: int | None = None):
+    """Load the LM (+ adapter), Mimi and tokenizer, and prefill the voice / role system prompt.
+    `max_frames` caps the KV cache (default: as much of the context as fits in GPU memory)."""
+    import torch
+
+    from .chat import DuplexChat
+    from .checkpoint import load_lm, load_lm_int4_cached, load_mimi, load_text_tokenizer, personaplex_voices
+    from .lora import load_lora
+    from .sampling import SamplingConfig
+
+    if args.seed is not None:
+        torch.manual_seed(args.seed)
+    # Inference never needs the user-stream depth steps: an 8-step model is ~0.7B params lighter.
+    source, quant = args.lm_weights or args.repo, _quant_for(args)
+    if quant is not None and not args.no_cache:
+        lm = load_lm_int4_cached(source, args.device, dep_q=8, quant=quant)
+    else:
+        lm = load_lm(source, device=args.device, quant=quant, dep_q=8)
+    if args.adapter:
+        load_lora(lm, args.adapter)
+    sampling = SamplingConfig.greedy() if args.greedy else SamplingConfig()
+    mimi, tokenizer = load_mimi(args.repo, device=args.device), load_text_tokenizer(args.repo)
+    graphs = False if args.no_cuda_graph else None
+    capacity = min(lm.cfg.temporal.context, max_frames) if max_frames else None
+    chat = DuplexChat(lm, mimi, tokenizer, sampling, capacity=capacity, cuda_graph=graphs)
+    voice = Path(args.voice)
+    if not voice.exists():
+        voice = personaplex_voices(args.repo) / args.voice
+    chat.start(voice=voice, role=args.role)
+    return chat
+
+
+def chat(args) -> None:
+    from .audio import load_audio, save_audio
+    from .config import FRAME_SIZE
+
+    user = load_audio(args.input)
+    chat = _start_chat(args, max_frames=-(-len(user) // FRAME_SIZE) + 512)  # the file + prompt allowance
+    wav, text = chat.respond(user)
+    save_audio(args.output, wav)
+    if args.output_text:
+        Path(args.output_text).write_text(json.dumps({"text": text}, ensure_ascii=False))
+    print(text)
+
+
+def live(args) -> None:
+    from .live import list_devices, run_live
+
+    if args.list_devices:
+        print(list_devices())
+        return
+    chat = _start_chat(args, max_frames=args.context)
+    print(f"context: {chat.generator.cache.capacity / 12.5:.0f} s")
+    run_live(chat, args.input_device, args.output_device, args.record)
+
+
+def prepare(args) -> None:
+    from .checkpoint import load_mimi, load_text_tokenizer
+    from .data import prepare_dataset
+
+    mimi = load_mimi(args.repo, device=args.device)
+    prepare_dataset(args.manifest, args.out, mimi, load_text_tokenizer(args.repo), args.max_frames)
+
+
+def train(args) -> None:
+    from .train import TrainConfig, train
+
+    fields = {f.name for f in dataclasses.fields(TrainConfig)}
+    train(TrainConfig(**{k: v for k, v in vars(args).items() if k in fields}))
+
+
+def quantize(args) -> None:
+    import torch
+
+    from .checkpoint import load_lm, save_lm
+    from .config import PRESETS
+    from .quant import QuantConfig
+
+    cfg = PRESETS[args.model]() if args.model else None
+    lm = load_lm(args.source, cfg, args.device, torch.bfloat16, QuantConfig(group_size=args.group_size), args.dep_q)
+    save_lm(lm, args.out)
+
+
+def export(args) -> None:
+    import torch
+    from safetensors.torch import save_file
+
+    from .checkpoint import export_lm_state_dict, load_lm
+    from .lora import load_lora, merge_lora_
+
+    lm = load_lm(args.base, device=args.device, dtype=torch.bfloat16)
+    load_lora(lm, args.adapter)
+    merge_lora_(lm)
+    save_file(export_lm_state_dict(lm), args.out)
+
+
+# ------------------------------------------------------------------------------------- parser
+def _add_dataclass_args(parser: argparse.ArgumentParser, cls) -> None:
+    """One `--flag` per dataclass field (`--no-flag` for booleans), typed from the annotation."""
+    hints = typing.get_type_hints(cls)
+    for f in dataclasses.fields(cls):
+        tp = hints[f.name]
+        optional = isinstance(tp, types.UnionType) and type(None) in tp.__args__
+        base = next(a for a in tp.__args__ if a is not type(None)) if optional else tp
+        flag = "--" + f.name.replace("_", "-")
+        required = f.default is dataclasses.MISSING
+        if base is bool:
+            parser.add_argument(flag, action=argparse.BooleanOptionalAction, default=f.default)
+        else:
+            convert = (lambda s, b=base: None if s.lower() == "none" else b(s)) if optional else base
+            parser.add_argument(flag, type=convert, required=required, default=None if required else f.default)
+
+
+def main() -> None:
+    # Fewer fragmentation OOMs on small GPUs; must be set before CUDA initializes.
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    parser = argparse.ArgumentParser(prog="molly", description="Full-duplex speech LM (Moshi / PersonaPlex).")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    def add_model_args(p: argparse.ArgumentParser) -> None:
+        p.add_argument(
+            "--voice", default="NATF2.pt", help="preset (NATF0-3, NATM0-3, VARF0-4, VARM0-4 .pt) or .pt/.wav path"
+        )
+        p.add_argument("--role", default=DEFAULT_ROLE, help="text prompt")
+        p.add_argument("--repo", default="nvidia/personaplex-7b-v1", help="HF repo or local directory")
+        p.add_argument("--lm-weights", help="local LM checkpoint (reference or molly layout)")
+        p.add_argument("--adapter", help="LoRA adapter from `molly train`")
+        p.add_argument("--quant", choices=("auto", "int4", "none"), default="auto")
+        p.add_argument("--no-cache", action="store_true", help="do not keep an int4 copy in ~/.cache/molly")
+        p.add_argument("--device", default="cuda")
+        p.add_argument("--greedy", action="store_true")
+        p.add_argument("--seed", type=int)
+        p.add_argument("--no-cuda-graph", action="store_true")
+
+    p = sub.add_parser("chat", help="run full-duplex inference on a recording of the user")
+    p.add_argument("--input", required=True, help="user audio (any format soundfile reads)")
+    p.add_argument("--output", required=True, help="agent audio WAV to write (same length as input)")
+    p.add_argument("--output-text", help="optional JSON file for the agent text")
+    add_model_args(p)
+    p.set_defaults(fn=chat)
+
+    p = sub.add_parser("live", help="talk to the model live through a microphone and headphones")
+    add_model_args(p)
+    p.add_argument("--input-device", help="microphone (index or name, see --list-devices)")
+    p.add_argument("--output-device", help="headphones (index or name)")
+    p.add_argument("--list-devices", action="store_true", help="print the sound devices and exit")
+    p.add_argument("--context", type=int, help="KV-cache frames (default: as many as fit, up to 3000)")
+    p.add_argument("--record", help="stereo WAV of the conversation (agent left, user right)")
+    p.set_defaults(fn=live)
+
+    p = sub.add_parser("prepare", help="tokenize a dialogue manifest into a training dataset")
+    p.add_argument("--manifest", required=True, help="JSON lines, see `molly.data`")
+    p.add_argument("--out", required=True)
+    p.add_argument("--repo", default="nvidia/personaplex-7b-v1", help="source of Mimi + tokenizer")
+    p.add_argument("--max-frames", type=int, help="crop examples to this many frames")
+    p.add_argument("--device", default="cuda")
+    p.set_defaults(fn=prepare)
+
+    from .train import TrainConfig
+
+    p = sub.add_parser("train", help="fine-tune (full / LoRA / QLoRA) or train from scratch")
+    _add_dataclass_args(p, TrainConfig)
+    p.set_defaults(fn=train)
+
+    p = sub.add_parser("quantize", help="save an int4 copy of an LM checkpoint (fast to load)")
+    p.add_argument("--source", default="nvidia/personaplex-7b-v1")
+    p.add_argument("--out", required=True)
+    p.add_argument("--model", help="config preset (default: the checkpoint's own / PersonaPlex-7B)")
+    p.add_argument("--dep-q", type=int, help="keep only this many depth steps (8 = inference)")
+    p.add_argument("--group-size", type=int, default=128)
+    p.add_argument("--device", default="cuda")
+    p.set_defaults(fn=quantize)
+
+    p = sub.add_parser("export", help="merge a LoRA adapter and write a reference checkpoint")
+    p.add_argument("--base", default="nvidia/personaplex-7b-v1")
+    p.add_argument("--adapter", required=True)
+    p.add_argument("--out", required=True)
+    p.add_argument("--device", default="cpu")
+    p.set_defaults(fn=export)
+
+    args = parser.parse_args()
+    args.fn(args)

@@ -1,0 +1,214 @@
+"""Training data in the aligned `[17, T]` token-grid layout.
+
+A PersonaPlex training example is `hybrid system prompt ++ dialogue`, with the loss masked on the
+prompt. The dialogue has the agent's time-aligned text ("inner monologue"), the agent's Mimi codes
+and the user's Mimi codes, all at 12.5 Hz.
+
+Audio is tokenized once (`prepare_dataset`, GPU Mimi) into a memory-mapped int16 token file, so a
+training step reads ~70 KB per example and never touches audio: data loading costs nothing.
+
+Manifest (JSON lines) consumed by `prepare_dataset`, one dialogue per line::
+
+    {"audio": "dialog.wav",                    # stereo: channel 0 = agent, 1 = user
+     "words": [["Hello", 0.42, 0.71], ...],    # agent words with start / end seconds
+     "role": "You are a helpful assistant.",   # optional text prompt
+     "voice": "voice.wav"}                     # optional voice-prompt sample of the agent
+
+(`"agent"` / `"user"` mono files may replace `"audio"`.) Relative paths are resolved against the
+manifest's directory.
+"""
+
+from __future__ import annotations
+
+import json
+from collections import deque
+from collections.abc import Callable, Sequence
+from pathlib import Path
+
+import numpy as np
+import torch
+from torch import Tensor
+
+from .config import FRAME_RATE, TEXT_EPAD, TEXT_PAD, ZERO_TOKEN
+
+Word = tuple[str, float, float]  # (word, start_sec, end_sec) of the agent's speech
+
+
+def align_text(
+    words: Sequence[Word],
+    tokenize: Callable[[str], list[int]],
+    num_frames: int,
+    frame_rate: float = FRAME_RATE,
+    keep_and_shift: bool = False,
+) -> Tensor:
+    """Place word tokens on the frame grid (port of moshi-finetune's `Interleaver`).
+
+    A word's tokens start at the first frame that overlaps its start time and occupy consecutive
+    frames; the padding frame right before a word becomes `EPAD`; everything else is `PAD`.
+    With `keep_and_shift=False` a word that arrives before the previous one is fully written
+    replaces the remaining tokens (reference default); `True` queues them instead.
+    `tokenize` is e.g. `sentencepiece_processor.encode`.
+    """
+    words = sorted((w for w in words if w[1] < w[2]), key=lambda w: w[1])
+    tokens = [TEXT_PAD] * num_frames
+    queue: deque[int] = deque()
+    i = 0
+    for t in range(num_frames):
+        while i < len(words) and words[i][1] * frame_rate < t + 1:
+            toks = tokenize(words[i][0].strip())
+            queue = deque([*queue, *toks]) if keep_and_shift else deque(toks)
+            i += 1
+        if queue:
+            if t > 0 and tokens[t - 1] == TEXT_PAD:
+                tokens[t - 1] = TEXT_EPAD
+            tokens[t] = queue.popleft()
+    return torch.tensor(tokens, dtype=torch.long)
+
+
+def build_example(
+    agent_codes: Tensor,
+    user_codes: Tensor,
+    agent_text: Tensor,
+    prompt: Tensor | None = None,
+) -> tuple[Tensor, Tensor]:
+    """Stack one dialogue into `codes[17, P + T]` plus a `loss_mask[P + T]` that is False on the
+    prompt. `agent_codes` / `user_codes` are `[8, T]` Mimi codes, `agent_text` is `[T]`.
+    Use `ZERO_TOKEN` for streams that are unknown in some frames (no input, no loss)."""
+    T = agent_text.shape[-1]
+    if agent_codes.shape[-1] != T or user_codes.shape[-1] != T:
+        raise ValueError("text, agent and user streams must have the same number of frames")
+    dialogue = torch.cat((agent_text.view(1, T), agent_codes, user_codes)).long()
+    P = 0 if prompt is None else prompt.shape[-1]
+    codes = dialogue if prompt is None else torch.cat((prompt.long(), dialogue), dim=1)
+    mask = torch.ones(P + T, dtype=torch.bool)
+    mask[:P] = False
+    return codes, mask
+
+
+def collate(examples: Sequence[tuple[Tensor, Tensor]], length: int | None = None) -> tuple[Tensor, Tensor]:
+    """Right-pad (or crop) to a common length. Padding is `ZERO_TOKEN`: it embeds to zero, is
+    never a target, and being at the end it cannot influence earlier (causal) positions."""
+    length = length or max(c.shape[-1] for c, _ in examples)
+    codes = torch.full((len(examples), examples[0][0].shape[0], length), ZERO_TOKEN, dtype=torch.long)
+    masks = torch.zeros(len(examples), length, dtype=torch.bool)
+    for b, (c, m) in enumerate(examples):
+        n = min(length, c.shape[-1])
+        codes[b, :, :n], masks[b, :n] = c[:, :n], m[:n]
+    return codes, masks
+
+
+# ----------------------------------------------------------------------------- token datasets
+class TokenDataset:
+    """Prepared examples: `tokens.bin` (int16, `[frames, streams]`, all examples back to back)
+    and `index.json` (`{"num_streams": K, "examples": [[offset, length, prompt_frames], ...]}`)."""
+
+    def __init__(self, path: str | Path) -> None:
+        path = Path(path)
+        meta = json.loads((path / "index.json").read_text())
+        self.num_streams = meta["num_streams"]
+        self.examples = np.asarray(meta["examples"], dtype=np.int64).reshape(-1, 3)
+        self.tokens = np.memmap(path / "tokens.bin", dtype=np.int16, mode="r").reshape(-1, self.num_streams)
+
+    def __len__(self) -> int:
+        return len(self.examples)
+
+    @property
+    def num_frames(self) -> int:
+        return int(self.examples[:, 1].sum())
+
+    def __getitem__(self, i: int) -> tuple[Tensor, Tensor]:
+        """Whole example `i`: `(codes[K, T], loss_mask[T])`."""
+        offset, length, prompt = self.examples[i]
+        codes = torch.from_numpy(self.tokens[offset : offset + length].T.astype(np.int64))
+        mask = torch.arange(length) >= prompt
+        return codes, mask
+
+    def crop(self, i: int, length: int, rng: np.random.Generator) -> tuple[Tensor, Tensor]:
+        """Example `i` cut to at most `length` frames: the full prompt, then a random window of
+        the dialogue (a fresh start position every time it is drawn)."""
+        offset, total, prompt = (int(v) for v in self.examples[i])
+        window = min(total - prompt, max(0, length - prompt))
+        start = offset + prompt + int(rng.integers(0, total - prompt - window + 1))
+        rows = np.concatenate((self.tokens[offset : offset + min(prompt, length)], self.tokens[start : start + window]))
+        mask = np.arange(len(rows)) >= min(prompt, length)
+        return torch.from_numpy(rows.T.astype(np.int64)), torch.from_numpy(mask)
+
+    def sample(self, batch_size: int, length: int, rng: np.random.Generator) -> tuple[Tensor, Tensor]:
+        """A random batch `(codes[B, K, length], loss_mask[B, length])`, padded with `ZERO_TOKEN`."""
+        idx = rng.integers(0, len(self), batch_size)
+        return collate([self.crop(int(i), length, rng) for i in idx], length)
+
+
+class TokenDatasetWriter:
+    """Append examples to a `TokenDataset` directory (`with TokenDatasetWriter(path) as w: ...`)."""
+
+    def __init__(self, path: str | Path, num_streams: int = 17) -> None:
+        self.path = Path(path)
+        self.path.mkdir(parents=True, exist_ok=True)
+        self.num_streams = num_streams
+        self.examples: list[list[int]] = []
+        self.offset = 0
+        self._file = open(self.path / "tokens.bin", "wb")  # noqa: SIM115
+
+    def add(self, codes: Tensor, prompt_frames: int = 0) -> None:
+        if codes.shape[0] != self.num_streams:
+            raise ValueError(f"expected {self.num_streams} streams, got {codes.shape[0]}")
+        if codes.min() < -1 or codes.max() > np.iinfo(np.int16).max:
+            raise ValueError("token ids must fit int16 (and be >= ZERO_TOKEN)")
+        rows = codes.T.to(torch.int16).contiguous().numpy()
+        self._file.write(rows.tobytes())
+        self.examples.append([self.offset, rows.shape[0], prompt_frames])
+        self.offset += rows.shape[0]
+
+    def close(self) -> None:
+        self._file.close()
+        index = {"num_streams": self.num_streams, "examples": self.examples}
+        (self.path / "index.json").write_text(json.dumps(index))
+
+    def __enter__(self) -> TokenDatasetWriter:
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+
+# ------------------------------------------------------------------------- audio -> token grid
+@torch.no_grad()
+def encode_dialogue(mimi, agent_wav: Tensor, user_wav: Tensor, chunk_frames: int = 250) -> tuple[Tensor, Tensor]:
+    """Mimi-encode both sides of a 24 kHz two-channel conversation in one batch (in chunks, so any
+    length fits in memory) -> 2 x `[8, T]`."""
+    n = max(agent_wav.shape[-1], user_wav.shape[-1])
+    wav = torch.zeros(2, 1, n, device=mimi.device)
+    wav[0, 0, : agent_wav.shape[-1]] = agent_wav.flatten()
+    wav[1, 0, : user_wav.shape[-1]] = user_wav.flatten()
+    codes = mimi.encode_chunked(wav, chunk_frames)
+    return codes[0], codes[1]
+
+
+def prepare_dataset(manifest: str | Path, out: str | Path, mimi, tokenizer, max_frames: int | None = None) -> None:
+    """Tokenize every dialogue of a JSONL `manifest` (format: module docstring) into `out`."""
+    from tqdm import tqdm
+
+    from .audio import load_audio
+    from .prompts import build_system_prompt, encode_voice, wrap_system_tags
+
+    manifest = Path(manifest)
+    lines = [json.loads(line) for line in manifest.read_text().splitlines() if line.strip()]
+
+    def resolve(p: str) -> Path:
+        return Path(p) if Path(p).is_absolute() else manifest.parent / p
+
+    with TokenDatasetWriter(out) as writer:
+        for item in tqdm(lines, desc="tokenizing", unit="dialogue"):
+            if "audio" in item:
+                agent, user = load_audio(resolve(item["audio"]), mono=False)[:2]
+            else:
+                agent, user = load_audio(resolve(item["agent"])), load_audio(resolve(item["user"]))
+            agent_codes, user_codes = encode_dialogue(mimi, torch.from_numpy(agent), torch.from_numpy(user))
+            T = agent_codes.shape[-1]
+            text = align_text([tuple(w) for w in item["words"]], tokenizer.encode, T)
+            voice = encode_voice(mimi, load_audio(resolve(item["voice"]))) if item.get("voice") else None
+            role = tokenizer.encode(wrap_system_tags(item["role"])) if item.get("role") else None
+            prompt = build_system_prompt(voice, role)
+            codes, _ = build_example(agent_codes.cpu(), user_codes.cpu(), text, prompt)
+            writer.add(codes[:, :max_frames] if max_frames else codes, prompt.shape[-1])
