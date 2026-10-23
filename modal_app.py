@@ -25,7 +25,6 @@ image = (
     modal.Image.debian_slim(python_version="3.14")
     .apt_install("build-essential")  # Triton compiles its launchers (torch.compile)
     .uv_sync(extras=["speaker"])
-    .run_commands("ln -s /.uv/uv /usr/local/bin/uv")  # the TTS worker runs in its own `uv run` env
     .env({"PYTHONPATH": "/root/src", "HF_HOME": "/hf", "PYTHON_CPU_COUNT": "8"})  # process pools: 8 cores
     .add_local_dir("src", "/root/src")
 )
@@ -34,14 +33,21 @@ CLIPS = modal.Volume.from_name("molly-tears", create_if_missing=True)  # the TEA
 HF = modal.Volume.from_name("molly-hf", create_if_missing=True)  # Hugging Face cache
 
 
+def dotenv(path: str = ".env") -> dict[str, str]:
+    """`KEY=value` lines of `.env` (API keys), read as `molly.cli.load_dotenv` reads them."""
+    lines = Path(path).read_text().splitlines() if Path(path).is_file() else []
+    pairs = (line.strip().partition("=") for line in lines)
+    return {k.removeprefix("export ").strip(): v.strip().strip("'\"") for k, sep, v in pairs if sep and k[:1] != "#"}
+
+
 @app.function(
     image=image,
     gpu="H100",
     cpu=8,
     memory=32768,
-    timeout=4 * 3600,
+    timeout=2 * 3600,  # caps a runaway job at ~$9
     volumes={"/work": WORK, "/tears": CLIPS, "/hf": HF},
-    secrets=[modal.Secret.from_name("huggingface"), modal.Secret.from_dotenv()],
+    secrets=[modal.Secret.from_name("huggingface"), modal.Secret.from_dict(dotenv())],
 )
 def run_molly(cmd: str) -> None:
     import os

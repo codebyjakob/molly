@@ -26,11 +26,18 @@ class ASR:
         self.batch_size = batch_size
 
     def __call__(self, wavs: list[np.ndarray]) -> list[str]:
-        inputs = [{"raw": w.astype(np.float32), "sampling_rate": ASR_RATE} for w in wavs]
+        texts = [""] * len(wavs)
         kwargs = {"language": "en", "task": "transcribe"}
-        long = any(len(w) > 30 * ASR_RATE for w in wavs)  # Whisper's long-form mode needs timestamps
-        outs = self.pipe(inputs, batch_size=self.batch_size, generate_kwargs=kwargs, return_timestamps=long)
-        return [o["text"].strip() for o in outs]
+        for long in (False, True):  # Whisper's long-form mode (over 30 s): timestamps, one at a time
+            idx = [i for i, w in enumerate(wavs) if (len(w) > 30 * ASR_RATE) == long]
+            if not idx:
+                continue
+            inputs = [{"raw": wavs[i].astype(np.float32), "sampling_rate": ASR_RATE} for i in idx]
+            batch = 1 if long else self.batch_size
+            outs = self.pipe(inputs, batch_size=batch, generate_kwargs=kwargs, return_timestamps=long)
+            for i, out in zip(idx, outs, strict=True):
+                texts[i] = out["text"].strip()
+        return texts
 
 
 def normalize_text(text: str) -> str:
