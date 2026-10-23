@@ -9,7 +9,8 @@ batch 32 x 2048 frames = 163.84 s, loss masked on the system prompt. That needs 
 
 Every `TrainConfig` field is a `molly train` flag. A run directory holds `config.json`, the
 weights (`adapter.safetensors` for LoRA runs, `model.safetensors` otherwise) and `state.pt`
-(optimizer, schedule, RNG), so re-running the same command resumes.
+(optimizer, schedule, RNG), so re-running the same command resumes. LoRA runs also keep every
+checkpoint's adapter (`adapter_000250.safetensors`, ...), to pick the step by validation loss.
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import math
+import shutil
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -62,7 +64,7 @@ class TrainConfig:
     offload_optimizer: bool | None = None  # AdamW state in CPU memory; None = on for QLoRA
     compile: bool = True  # regional torch.compile of the transformer layers
     log_every: int = 10
-    save_every: int = 250
+    save_every: int = 250  # LoRA runs keep each checkpoint's adapter as well
     seed: int = 0
     device: str = "cuda"
 
@@ -174,7 +176,9 @@ def build_model(cfg: TrainConfig, resume: Path | None = None) -> DuplexLM:
 
 def _save(model: DuplexLM, opt, sched, step: int, rng: np.random.Generator, cfg: TrainConfig, out: Path) -> None:
     if cfg.lora_rank:
-        save_lora(model, out / "adapter.safetensors")
+        adapter = out / f"adapter_{step:06d}.safetensors"
+        save_lora(model, adapter)
+        shutil.copyfile(adapter, out / "adapter.safetensors")
     else:
         save_lm(model, out / "model.safetensors")
     state = {

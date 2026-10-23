@@ -60,9 +60,12 @@ molly speaker download --root ~/datasets/tears                       # ~75 GB of
 echo NVIDIA_API_KEY=... > .env   # or OPENAI_API_KEY (+ OPENAI_BASE_URL); MOLLY_LLM_MODEL overrides the model
 molly speaker build --root ~/datasets/tears --out data/speaker        # resumable; --max-speakers 3 for a pilot
 molly train --data data/speaker/tokens/train/voice:0.5,data/speaker/tokens/train/normal:0.25,data/speaker/tokens/train/replay:0.25 \
-    --out runs/speaker --quant --lora-rank 16 --seq-len 1024 --user-weight 0
+    --out runs/speaker --quant --lora-rank 16 --seq-len 1024 --user-weight 0    # keeps adapter_<step>.safetensors
+molly eval --tasks loss --adapter runs/speaker/adapter_000500.safetensors --data data/speaker/tokens/dev/voice --out runs/speaker/dev500
+molly speaker eval --data data/speaker --root ~/datasets/tears --out runs/speaker/eval   # the base model alone, before training
 molly speaker eval --data data/speaker --root ~/datasets/tears --adapter runs/speaker/adapter.safetensors --out runs/speaker/eval
-molly eval --adapter runs/speaker/adapter.safetensors --data data/speaker/tokens/dev/replay --out runs/speaker/eval
+molly eval --adapter runs/speaker/adapter.safetensors --data data/speaker/tokens/dev/replay --out runs/speaker/eval \
+    --full-duplex-bench ~/datasets/full-duplex-bench
 ```
 
 How the data is made (`molly.speaker`):
@@ -99,7 +102,11 @@ macro-F1 and off-by-one, against majority-class and transcript-only baselines. I
 claims and BERTScore on descriptions, consistency across clips, whether the probes move the right
 attribute, unprompted voice comments, fairness by group, and latency. `molly eval` covers what
 must not break: CE and KL drift from the base, spoken QA, turn-taking, WER, HER, DNSMOS, speaker
-similarity, role following, and Full-Duplex-Bench outputs.
+similarity, role following, and Full-Duplex-Bench outputs. Given an adapter, both commands play the
+base model too, at the same precision. `molly speaker eval` skips the answers already in `--out`,
+so a fine-tuned run in the baseline's directory only plays and judges the new model.
+Full-Duplex-Bench data is mirrored per model into `<out>/full_duplex_bench/{base,finetuned}`, for
+the benchmark's own scripts.
 
 ## Python
 

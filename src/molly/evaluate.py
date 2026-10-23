@@ -13,8 +13,9 @@
                agent's audio to its voice prompt (voice drift)
     roles      PersonaPlex-style role prompts; an LLM judges base vs fine-tuned replies pairwise
 
-`full_duplex_bench` writes `output.wav` next to every Full-Duplex-Bench `input.wav`, for the
-benchmark's own scorer (pauses, backchannels, turn-taking, interruptions).
+`full_duplex_bench` mirrors the Full-Duplex-Bench data once per model (`<out>/full_duplex_bench/base`,
+`.../finetuned`) and writes `output.wav` next to every `input.wav`, for the benchmark's own scorer
+(pauses, backchannels, turn-taking, interruptions).
 """
 
 from __future__ import annotations
@@ -293,16 +294,23 @@ def judge_roles(llm, replies: dict[str, list[str]], seed: int = 0) -> dict[str, 
 
 
 # --------------------------------------------------------------------------- Full-Duplex-Bench
-def full_duplex_bench(chat: DuplexChat, root: str | Path, voice, role: str) -> int:
-    """Write `output.wav` (the agent, aligned with the input) next to every `input.wav` under
-    `root`; returns how many were written. Score them with the benchmark's own scripts."""
+def full_duplex_bench(chat: DuplexChat, root: str | Path, out: str | Path, voice, role: str) -> int:
+    """Mirror every sample directory under `root` into `out` (a symlink per input file) and write
+    `output.wav` (the agent, aligned with the input) next to each `input.wav` there; returns how
+    many were written. `root` stays untouched. Score `out` with the benchmark's own scripts."""
+    root, out = Path(root), Path(out)
     written = 0
-    for path in sorted(Path(root).rglob("input.wav")):
-        out = path.with_name("output.wav")
-        if not out.exists():
+    for path in sorted(root.rglob("input.wav")):
+        sample = out / path.parent.relative_to(root)
+        sample.mkdir(parents=True, exist_ok=True)
+        for src in path.parent.iterdir():
+            link = sample / src.name
+            if src.is_file() and not src.name.startswith("output") and not link.is_symlink():
+                link.symlink_to(src.resolve())
+        if not (sample / "output.wav").exists():
             chat.start(voice=voice, role=role)
             wav, _ = chat.respond(load_audio(path))
-            save_audio(out, wav)
+            save_audio(sample / "output.wav", wav)
             written += 1
     return written
 
@@ -319,7 +327,7 @@ class EvalConfig:
     qa_limit: int | None = 300  # questions per spoken-QA set (None: all)
     voice: str = "NATF2"  # agent voice preset
     role: str = DEFAULT_ROLE
-    full_duplex_bench: str | None = None  # Full-Duplex-Bench data root to write outputs into
+    full_duplex_bench: str | None = None  # Full-Duplex-Bench data root (outputs: <out>/full_duplex_bench)
     batch_size: int | None = None  # default: as many as fit in GPU memory
     llm: bool = True  # LLM judge for HER and roles
     llm_model: str | None = None  # default: see `molly.llm.ENDPOINTS`
@@ -348,9 +356,10 @@ def _role_audio(out: Path, voice: tuple[Path, str, list[str]]) -> list[np.ndarra
 
 
 def _run_model(cfg: EvalConfig, tasks: set[str], qa: dict, role_audio: list, mimi, tokenizer) -> tuple:
-    """Everything that needs the LM: loss / drift, the simulated conversations of the fine-tuned
-    and the base model (a fresh simulator each: its CUDA graph captures that variant) and the
-    Full-Duplex-Bench outputs. The LM is freed on return, for the scorers."""
+    """Everything that needs the LM: loss / drift, then for the base model (and the fine-tuned
+    one, given an adapter) the simulated conversations and the Full-Duplex-Bench outputs, with a
+    fresh simulator / chat each: its CUDA graph captures that variant. The LM is freed on return,
+    for the scorers."""
     lm = load_inference_lm(cfg.repo, cfg.device, adapter=cfg.adapter)
     report: dict = {}
     if "loss" in tasks and cfg.data:
@@ -359,10 +368,10 @@ def _run_model(cfg: EvalConfig, tasks: set[str], qa: dict, role_audio: list, mim
     prompt = lambda role: build_system_prompt(voice, tokenizer.encode(wrap_system_tags(role)))
     sims: dict[str, list[Simulated]] = defaultdict(list)
     role_replies: dict[str, list[str]] = {}
-    variants = {"finetuned": nullcontext, "base": lambda: lora_disabled(lm)}
-    for name in ("finetuned", "base") if cfg.adapter else ("finetuned",):
+    contexts = {"finetuned": nullcontext, "base": lambda: lora_disabled(lm)}
+    for name in ("finetuned", "base") if cfg.adapter else ("base",):
         report[name] = {}
-        with variants[name]():
+        with contexts[name]():
             sim = Simulator(lm, mimi, cfg.batch_size, 192 + int((TIMING.max_reply + 15) * FRAME_RATE), timing=TIMING)
             for qa_name, items in qa.items():
                 done = play(sim, prompt(cfg.role), [load_audio(path) for path, _, _ in items], cfg.seed)
@@ -377,14 +386,18 @@ def _run_model(cfg: EvalConfig, tasks: set[str], qa: dict, role_audio: list, mim
                 sims[name] += done
             del sim
             mimi.stop_streaming()
-    if cfg.full_duplex_bench:
-        chat = DuplexChat(lm, mimi, tokenizer)
-        report["full_duplex_bench_written"] = full_duplex_bench(chat, cfg.full_duplex_bench, voice, cfg.role)
+            if cfg.full_duplex_bench:
+                chat = DuplexChat(lm, mimi, tokenizer)
+                fdb_out = Path(cfg.out) / "full_duplex_bench" / name
+                written = full_duplex_bench(chat, cfg.full_duplex_bench, fdb_out, voice, cfg.role)
+                report[name]["full_duplex_bench_written"] = written
+                del chat
+                mimi.stop_streaming()
     return report, sims, role_replies, voice
 
 
 def evaluate(cfg: EvalConfig) -> dict:
-    """Run the selected tasks on the fine-tuned model and, given an adapter, on the base model."""
+    """Run the selected tasks on the base model and, given an adapter, on the fine-tuned one."""
     out = Path(cfg.out)
     out.mkdir(parents=True, exist_ok=True)
     tasks = set(cfg.tasks.split(","))
