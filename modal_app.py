@@ -12,9 +12,11 @@ Run from the repository root (the image is built from `pyproject.toml` and `uv.l
     modal run modal_app.py --cmd "speaker build --root $HOME/datasets/tears --out data/speaker ..."
     modal volume get molly runs/speaker runs/speaker
 
-API keys in `.env` go along as a secret, for LLM calls (the text bank, `molly eval`'s judge).
+API keys in `.env` go along as a secret, for LLM calls (the text bank, `molly eval`'s judge). When
+hosted free tiers throttle, `judge` serves an open LLM judge instead (see its docstring).
 """
 
+import os
 import shlex
 from pathlib import Path
 
@@ -31,6 +33,8 @@ image = (
 WORK = modal.Volume.from_name("molly", create_if_missing=True)  # data/ and runs/
 CLIPS = modal.Volume.from_name("molly-tears", create_if_missing=True)  # the TEARS clips/
 HF = modal.Volume.from_name("molly-hf", create_if_missing=True)  # Hugging Face cache
+JUDGE = "Qwen/Qwen3-30B-A3B-Instruct-2507-FP8"
+judge_image = modal.Image.debian_slim(python_version="3.12").uv_pip_install("vllm==0.11.0").env({"HF_HOME": "/hf"})
 
 
 def dotenv(path: str = ".env") -> dict[str, str]:
@@ -73,3 +77,25 @@ def run_molly(cmd: str) -> None:
 @app.local_entrypoint()
 def run(cmd: str) -> None:
     run_molly.remote(cmd)
+
+
+@app.function(
+    image=judge_image,
+    gpu="H100",
+    volumes={"/hf": HF},
+    max_containers=1,
+    scaledown_window=120,
+    secrets=[modal.Secret.from_dict({"MOLLY_JUDGE_KEY": os.environ.get("MOLLY_JUDGE_KEY", "")})],
+)
+@modal.concurrent(max_inputs=64)
+@modal.web_server(port=8000, startup_timeout=1200)
+def judge() -> None:
+    """An OpenAI-compatible LLM judge (vLLM). `MOLLY_JUDGE_KEY=... modal serve modal_app.py` prints
+    its URL; then run the scoring with `OPENAI_BASE_URL=<url>/v1 OPENAI_API_KEY=$MOLLY_JUDGE_KEY` and
+    `--llm-model` set to `JUDGE`."""
+    import subprocess
+
+    key = os.environ["MOLLY_JUDGE_KEY"]
+    if not key:
+        raise RuntimeError("serve with MOLLY_JUDGE_KEY set: the endpoint is public")
+    subprocess.Popen(["vllm", "serve", JUDGE, "--port", "8000", "--api-key", key, "--max-model-len", "8192"])
