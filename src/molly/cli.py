@@ -95,6 +95,12 @@ def speaker_build(args) -> None:
     build(_from_dataclass(BuildConfig, args))
 
 
+def speaker_targets(args) -> None:
+    from .speaker.targets import build_targets
+
+    build_targets(args.data, args.root, args.device, args.max_clips)
+
+
 def speaker_eval(args) -> None:
     from .speaker.evaluate import SpeakerEvalConfig, evaluate_speaker
 
@@ -240,6 +246,12 @@ def main() -> None:
     q = speaker.add_parser("build", help="profiles, questions, TTS, simulated dialogues -> token datasets")
     _add_dataclass_args(q, BuildConfig)
     q.set_defaults(fn=speaker_build)
+    q = speaker.add_parser("targets", help="proxy targets of the speaker embedding (`train --speaker-dim`)")
+    q.add_argument("--data", required=True, help="`molly speaker build` directory")
+    q.add_argument("--root", required=True, help="TEARS corpora directory")
+    q.add_argument("--max-clips", type=int, default=20, help="clips per speaker in the x-vector mean")
+    q.add_argument("--device", default="cuda")
+    q.set_defaults(fn=speaker_targets)
     q = speaker.add_parser("eval", help="speaker-awareness metrics on held-out speakers")
     _add_dataclass_args(q, SpeakerEvalConfig)
     q.set_defaults(fn=speaker_eval)

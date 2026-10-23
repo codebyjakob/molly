@@ -100,7 +100,9 @@ def collate(examples: Sequence[tuple[Tensor, Tensor]], length: int | None = None
 # ----------------------------------------------------------------------------- token datasets
 class TokenDataset:
     """Prepared examples: `tokens.bin` (int16, `[frames, streams]`, all examples back to back)
-    and `index.json` (`{"num_streams": K, "examples": [[offset, length, prompt_frames], ...]}`)."""
+    and `index.json` (`{"num_streams": K, "examples": [[offset, length, prompt_frames], ...]}`).
+    An optional `speaker.npz` holds the speaker embedding's proxy targets of every example
+    (`molly speaker targets`): `labels`, `xvector`, `start` and the `attributes` vocabulary."""
 
     def __init__(self, path: str | Path) -> None:
         path = Path(path)
@@ -109,6 +111,13 @@ class TokenDataset:
         self.examples = np.asarray(meta["examples"], dtype=np.int64).reshape(-1, 3)
         self.meta = meta.get("meta", [])  # per-example metadata, if the writer stored any
         self.tokens = np.memmap(path / "tokens.bin", dtype=np.int16, mode="r").reshape(-1, self.num_streams)
+        targets = path / "speaker.npz"
+        self.speaker = dict(np.load(targets)) if targets.exists() else None
+
+    @property
+    def speaker_attributes(self) -> dict[str, list[str]] | None:
+        """Label vocabulary of the speaker targets (attribute -> class names), if any."""
+        return None if self.speaker is None else json.loads(str(self.speaker["attributes"]))
 
     def __len__(self) -> int:
         return len(self.examples)
@@ -124,22 +133,24 @@ class TokenDataset:
         mask = torch.arange(length) >= prompt
         return codes, mask
 
-    def crop(self, i: int, length: int, rng: np.random.Generator) -> tuple[Tensor, Tensor]:
+    def crop(self, i: int, length: int, rng: np.random.Generator) -> tuple[Tensor, Tensor, int]:
         """Example `i` cut to at most `length` frames: the full prompt, then a random window of
-        the dialogue (a fresh start position every time it is drawn)."""
+        the dialogue (a fresh start position every time it is drawn). Also returns how many
+        dialogue frames the window skips."""
         offset, total, prompt = (int(v) for v in self.examples[i])
         window = min(total - prompt, max(0, length - prompt))
         start = offset + prompt + int(rng.integers(0, total - prompt - window + 1))
         rows = np.concatenate((self.tokens[offset : offset + min(prompt, length)], self.tokens[start : start + window]))
         mask = np.arange(len(rows)) >= min(prompt, length)
-        return torch.from_numpy(rows.T.astype(np.int64)), torch.from_numpy(mask)
+        return torch.from_numpy(rows.T.astype(np.int64)), torch.from_numpy(mask), start - offset - prompt
 
-    def sample(self, batch_size: int, length: int, rng: np.random.Generator) -> tuple[Tensor, Tensor]:
+    def sample(self, batch_size: int, length: int, rng: np.random.Generator, targets: bool = False):
         """A random batch `(codes[B, K, T], loss_mask[B, T])` of examples cropped to `length`
         frames, padded with `ZERO_TOKEN` to the longest one (`T <= length`): no compute is spent
-        on padding beyond what the batch needs."""
+        on padding beyond what the batch needs. With `targets`, also the speaker targets (see
+        `speaker_targets`)."""
         idx = rng.integers(0, len(self), batch_size)
-        return collate([self.crop(int(i), length, rng) for i in idx])
+        return _batch([(self, int(i), self.crop(int(i), length, rng)) for i in idx], targets)
 
 
 class TokenMixture:
@@ -161,10 +172,37 @@ class TokenMixture:
     def num_frames(self) -> int:
         return sum(d.num_frames for d in self.datasets)
 
-    def sample(self, batch_size: int, length: int, rng: np.random.Generator) -> tuple[Tensor, Tensor]:
+    @property
+    def speaker_attributes(self) -> dict[str, list[str]] | None:
+        vocabularies = [d.speaker_attributes for d in self.datasets]
+        if any(v != vocabularies[0] for v in vocabularies):
+            raise ValueError("the datasets' speaker targets use different label vocabularies")
+        return vocabularies[0]
+
+    def sample(self, batch_size: int, length: int, rng: np.random.Generator, targets: bool = False):
         which = rng.choice(len(self.datasets), batch_size, p=self.weights)
-        datasets = [self.datasets[w] for w in which]
-        return collate([d.crop(int(rng.integers(0, len(d))), length, rng) for d in datasets])
+        picks = []
+        for d in (self.datasets[w] for w in which):
+            i = int(rng.integers(0, len(d)))
+            picks.append((d, i, d.crop(i, length, rng)))
+        return _batch(picks, targets)
+
+
+def _batch(picks: list[tuple[TokenDataset, int, tuple[Tensor, Tensor, int]]], targets: bool):
+    codes, mask = collate([crop[:2] for _, _, crop in picks])
+    return (codes, mask, speaker_targets(picks)) if targets else (codes, mask)
+
+
+def speaker_targets(picks: list[tuple[TokenDataset, int, tuple[Tensor, Tensor, int]]]) -> dict[str, Tensor]:
+    """Speaker-embedding targets of `(dataset, example, crop)` picks: `labels[B, A]` (-1 =
+    unknown), `xvector[B, X]` and `start[B]`, the first dialogue frame of the crop to score."""
+    if any(d.speaker is None for d, _, _ in picks):
+        raise ValueError("no speaker targets in the data: run `molly speaker targets` first")
+    return {
+        "labels": torch.from_numpy(np.stack([d.speaker["labels"][i] for d, i, _ in picks]).astype(np.int64)),
+        "xvector": torch.from_numpy(np.stack([d.speaker["xvector"][i] for d, i, _ in picks]).astype(np.float32)),
+        "start": torch.tensor([max(0, int(d.speaker["start"][i]) - crop[2]) for d, i, crop in picks]),
+    }
 
 
 def open_tokens(spec: str | Path) -> TokenDataset | TokenMixture:

@@ -6,6 +6,9 @@ On top of an int4-quantized base model this is QLoRA: the 7B LM then trains in ~
     ... train ...
     save_lora(model, "adapter.safetensors")    # a few tens of MB
     load_lora(model, "adapter.safetensors")    # later, on a freshly loaded base model
+
+A model's speaker embedding (`molly.speaker_embedding`), if any, counts as part of its adapter:
+it is saved and loaded with it, and detached by `lora_disabled`.
 """
 
 from __future__ import annotations
@@ -86,17 +89,23 @@ def lora_layers(model: nn.Module) -> dict[str, Linear]:
 
 @contextmanager
 def lora_disabled(model: nn.Module) -> Iterator[nn.Module]:
-    """The base model inside the block (adapters detached, no copy). CUDA graphs captured
-    before or inside the block keep what they captured: build generators where they are used."""
+    """The base model inside the block (adapters and speaker embedding detached, no copy). CUDA
+    graphs captured before or inside the block keep what they captured: build generators where
+    they are used."""
     layers = lora_layers(model)
     adapters = {name: layer.lora for name, layer in layers.items()}
+    speaker = getattr(model, "speaker", None)
     for layer in layers.values():
         layer.lora = None
+    if speaker is not None:
+        model.speaker = None
     try:
         yield model
     finally:
         for name, layer in layers.items():
             layer.lora = adapters[name]
+        if speaker is not None:
+            model.speaker = speaker
 
 
 def add_lora_(model: nn.Module, cfg: LoRAConfig = LoRAConfig(), freeze: bool = True) -> nn.Module:
@@ -120,6 +129,8 @@ def add_lora_(model: nn.Module, cfg: LoRAConfig = LoRAConfig(), freeze: bool = T
 @torch.no_grad()
 def merge_lora_(model: nn.Module) -> nn.Module:
     """Fold every adapter into its (dense) base weight and remove it."""
+    if getattr(model, "speaker", None) is not None:
+        raise ValueError("a speaker embedding is a module of its own: it cannot be merged into the weights")
     for name, layer in lora_layers(model).items():
         if layer.quantized:
             raise ValueError(f"{name}: merge adapters into a dense (non-quantized) model")
@@ -136,7 +147,11 @@ def save_lora(model: nn.Module, path: str | Path) -> None:
     from safetensors.torch import save_file
 
     meta = {"lora_config": json.dumps(asdict(model.lora_config))}
-    save_file({k: v.contiguous() for k, v in lora_state_dict(model).items()}, str(path), meta)
+    tensors = lora_state_dict(model)
+    if (speaker := getattr(model, "speaker", None)) is not None:
+        meta["speaker_config"] = json.dumps(asdict(speaker.cfg))
+        tensors |= {f"speaker.{k}": v.detach() for k, v in speaker.state_dict().items()}
+    save_file({k: v.contiguous() for k, v in tensors.items()}, str(path), meta)
 
 
 def load_lora(model: nn.Module, path: str | Path, freeze: bool = True) -> nn.Module:
@@ -144,9 +159,16 @@ def load_lora(model: nn.Module, path: str | Path, freeze: bool = True) -> nn.Mod
     from safetensors import safe_open
 
     with safe_open(str(path), framework="pt") as f:
-        cfg = LoRAConfig(**json.loads(f.metadata()["lora_config"]))
+        meta = f.metadata()
         tensors = {k: f.get_tensor(k) for k in f.keys()}  # noqa: SIM118
-    add_lora_(model, cfg, freeze=freeze)
+    add_lora_(model, LoRAConfig(**json.loads(meta["lora_config"])), freeze=freeze)
+    speaker = {k.removeprefix("speaker."): tensors.pop(k) for k in list(tensors) if k.startswith("speaker.")}
+    if "speaker_config" in meta:
+        from .speaker_embedding import SpeakerEmbedding, SpeakerEmbeddingConfig
+
+        cfg = SpeakerEmbeddingConfig(**json.loads(meta["speaker_config"]))
+        model.speaker = SpeakerEmbedding(cfg, model.cfg.temporal.dim, model.cfg.card, device=model.device)
+        model.speaker.load_state_dict(speaker)
     missing = set(lora_state_dict(model)) - set(tensors)
     if missing:
         raise KeyError(f"adapter file lacks {sorted(missing)[:4]}")

@@ -17,6 +17,9 @@ The text stream of each batch row can be steered per step (`text_mode`): sampled
 forced (`TEXT_FORCE`), or `TEXT_SPEAK`: the model decides *when* to speak (it samples PAD, EPAD
 or a word token as usual) and the caller decides *what*: a sampled word token is replaced by the
 given one. That lets the model narrate a script at its own pace (`molly.simulate`).
+
+A model with a speaker embedding (`molly.speaker_embedding`) streams it in the same graph: each
+dialogue step feeds the newest complete user frame to its encoder, which keeps its own KV cache.
 """
 
 from __future__ import annotations
@@ -72,6 +75,7 @@ class DuplexGenerator:
         with torch.no_grad():
             self.cache = lm.init_cache(batch_size, capacity)
             self.depth_cache = lm.depth.init_cache(batch_size, G - 1)
+            self.speaker_cache = None if lm.speaker is None else lm.speaker.init_cache(batch_size, capacity)
         long = {"dtype": torch.long, "device": dev}
         self.window = torch.zeros(batch_size, K, self.W, **long)
         self.forced = torch.zeros(batch_size, K, self.W, dtype=torch.bool, device=dev)
@@ -86,6 +90,10 @@ class DuplexGenerator:
         self._text_idx = landing(range(1))
         # Emitted frame n - M: stream s sits in column 1 + d_s.
         self._emit_idx = torch.arange(G, **long) * self.W + 1 + delays[:G]
+        # The newest complete user frame, n - 1 - M, sits in column d_s (the speaker encoder's input).
+        self._speaker_streams = torch.tensor(list(cfg.user_streams), **long)
+        self._speaker_cols = delays[self._speaker_streams]
+        self._speaker_active = torch.zeros((), dtype=torch.bool, device=dev)
         # Static step inputs / outputs (the CUDA graph reads and writes exactly these).
         self._silence = torch.tensor(SILENCE_TOKENS, **long).expand(batch_size, -1)
         self._user = self._silence.clone()
@@ -107,6 +115,8 @@ class DuplexGenerator:
     def reset(self) -> None:
         """Start a new conversation (keeps allocations, so a captured graph stays valid)."""
         self.cache.reset()
+        if self.speaker_cache is not None:
+            self.speaker_cache.reset()
         K, M = self.cfg.num_streams, self.M
         self.window.copy_(self.lm.initial.view(1, K, 1).expand_as(self.window))
         self.forced.zero_()
@@ -184,6 +194,7 @@ class DuplexGenerator:
         self._force_agent.fill_(agent_codes is not None)
         if agent_codes is not None:
             self._agent.copy_(agent_codes)
+        self._speaker_active.fill_(self.step_idx - 1 - self.M >= self.prompt_frames)
         if self._graph is None:
             self._step()
         else:
@@ -224,7 +235,11 @@ class DuplexGenerator:
 
     def _core(self, in_row: Tensor, target: Tensor, target_forced: Tensor) -> Tensor:
         lm, s, G = self.lm, self.sampling, self.G
-        h = lm.temporal_step(in_row[:, None], self.cache)[:, 0]
+        speaker = None
+        if self.speaker_cache is not None:
+            frame = self.window[:, self._speaker_streams, self._speaker_cols]
+            speaker = lm.speaker.step(frame, self._speaker_active, self.speaker_cache)
+        h = lm.temporal_step(in_row[:, None], self.cache, speaker=speaker)[:, 0]
         tok = sample(lm.text_head(h), s.text_temperature, s.text_top_k)
         speak = (self._text_mode[:, 0] == TEXT_SPEAK) & (tok != TEXT_PAD) & (tok != TEXT_EPAD)
         tok = torch.where(speak, self._text[:, 0], tok)
@@ -239,7 +254,9 @@ class DuplexGenerator:
 
     @torch.no_grad()
     def _capture(self) -> None:
-        state = (self.window.clone(), self.forced.clone(), self.cache.pos.clone(), self.cache.offset.clone())
+        caches = [c for c in (self.cache, self.speaker_cache) if c is not None]
+        state = [self.window, self.forced, *(t for c in caches for t in (c.pos, c.offset))]
+        saved = [t.clone() for t in state]
         self._user.copy_(self.lm.initial[self.cfg.user_streams.start :])  # valid for any vocabulary
         side = torch.cuda.Stream()
         side.wait_stream(torch.cuda.current_stream())
@@ -251,5 +268,5 @@ class DuplexGenerator:
         with torch.cuda.graph(self._graph):
             self._step()
         # Warm-up and capture advanced the state: restore it (the KV slots they wrote are masked).
-        for dst, src in zip((self.window, self.forced, self.cache.pos, self.cache.offset), state, strict=True):
+        for dst, src in zip(state, saved, strict=True):
             dst.copy_(src)
