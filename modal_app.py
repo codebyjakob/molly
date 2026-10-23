@@ -79,23 +79,23 @@ def run(cmd: str) -> None:
     run_molly.remote(cmd)
 
 
-@app.function(
-    image=judge_image,
-    gpu="H100",
-    volumes={"/hf": HF},
-    max_containers=1,
-    scaledown_window=120,
-    secrets=[modal.Secret.from_dict({"MOLLY_JUDGE_KEY": os.environ.get("MOLLY_JUDGE_KEY", "")})],
-)
-@modal.concurrent(max_inputs=64)
-@modal.web_server(port=8000, startup_timeout=1200)
-def judge() -> None:
-    """An OpenAI-compatible LLM judge (vLLM). `MOLLY_JUDGE_KEY=... modal serve modal_app.py` prints
-    its URL; then run the scoring with `OPENAI_BASE_URL=<url>/v1 OPENAI_API_KEY=$MOLLY_JUDGE_KEY` and
-    `--llm-model` set to `JUDGE`."""
-    import subprocess
+if os.environ.get("MOLLY_JUDGE_KEY"):  # defined only when served: its endpoint is public
 
-    key = os.environ["MOLLY_JUDGE_KEY"]
-    if not key:
-        raise RuntimeError("serve with MOLLY_JUDGE_KEY set: the endpoint is public")
-    subprocess.Popen(["vllm", "serve", JUDGE, "--port", "8000", "--api-key", key, "--max-model-len", "8192"])
+    @app.function(
+        image=judge_image,
+        gpu="H100",
+        volumes={"/hf": HF},
+        max_containers=1,
+        scaledown_window=120,
+        secrets=[modal.Secret.from_dict({"MOLLY_JUDGE_KEY": os.environ["MOLLY_JUDGE_KEY"]})],
+    )
+    @modal.concurrent(max_inputs=64)
+    @modal.web_server(port=8000, startup_timeout=1200)
+    def judge() -> None:
+        """An OpenAI-compatible LLM judge (vLLM). `MOLLY_JUDGE_KEY=... modal serve modal_app.py` prints
+        its URL; then run the scoring with `OPENAI_BASE_URL=<url>/v1 OPENAI_API_KEY=$MOLLY_JUDGE_KEY` and
+        `--llm-model` set to `JUDGE`."""
+        import subprocess
+
+        key = os.environ["MOLLY_JUDGE_KEY"]
+        subprocess.Popen(["vllm", "serve", JUDGE, "--port", "8000", "--api-key", key, "--max-model-len", "8192"])

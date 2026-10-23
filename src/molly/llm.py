@@ -1,15 +1,22 @@
-"""JSON-returning LLM calls through any OpenAI-compatible chat-completions endpoint (OpenAI, NVIDIA
-Build, vLLM, Ollama, a university proxy, ...), with an on-disk cache and a thread pool.
+"""JSON-returning LLM calls through Claude on Amazon Bedrock or any OpenAI-compatible chat-completions
+endpoint (OpenAI, NVIDIA Build, Gemini, Vertex AI, vLLM, Ollama, a university proxy, ...), with an
+on-disk cache, a thread pool and an optional spending cap.
 
     llm = LLM(cache="runs/llm.jsonl")             # endpoint, key and model from the environment
     llm.json('Return {"answer": ...} for ...')    # -> dict
     llm.map(prompts)                               # many requests in parallel
 
-The endpoint follows the first API key set in the environment (`ENDPOINTS`); numbered keys of the
-same endpoint (`NVIDIA_API_KEY_1`, `NVIDIA_API_KEY_2`, ...) share the requests, each as fast as
-it is served. `OPENAI_BASE_URL` (e.g. a local vLLM) and `MOLLY_LLM_MODEL` override the URL and
-model. Every distinct request is answered once and kept in the cache, so the pipelines that
-generate text banks or judge thousands of answers can be rerun and resumed without paying twice.
+The endpoint follows the first API key set in the environment (`ENDPOINTS`), or the one named by
+`MOLLY_LLM_ENDPOINT` (e.g. `GEMINI_API_KEY`, which is never picked implicitly;
+`GOOGLE_CLOUD_PROJECT` for Vertex AI, which authenticates with gcloud's application-default
+credentials and defaults to gcloud's project); numbered keys of the same endpoint
+(`NVIDIA_API_KEY_1`, `NVIDIA_API_KEY_2`, ...) share the requests, each as fast as it is served.
+`OPENAI_BASE_URL` (e.g. a local vLLM) and `MOLLY_LLM_MODEL` override the URL and model. A Bedrock
+API key (`AWS_BEARER_TOKEN_BEDROCK`) calls Claude through the Messages API in `AWS_REGION` (default
+us-east-1), thinking off; other models think as little as they allow (`MODEL_FIELDS`).
+`MOLLY_LLM_BUDGET` (USD) stops a process from spending more on models with known prices (`PRICES`).
+Every distinct request is answered once and kept in the cache, so the pipelines that generate text
+banks or judge thousands of answers can be rerun and resumed without paying twice.
 """
 
 from __future__ import annotations
@@ -20,16 +27,54 @@ import json
 import os
 import random
 import re
+import subprocess
+import sys
 import threading
 import time
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-ENDPOINTS = {  # API-key variable -> (base URL, default model)
+ENDPOINTS = {  # API-key variable -> (base URL, default model); the first variable set wins
+    "AWS_BEARER_TOKEN_BEDROCK": ("https://bedrock-mantle.{region}.api.aws/anthropic", "anthropic.claude-haiku-5-5"),
     "OPENAI_API_KEY": (None, "gpt-5-mini"),  # None: $OPENAI_BASE_URL or api.openai.com
     "NVIDIA_API_KEY": ("https://integrate.api.nvidia.com/v1", "nvidia/nemotron-3.5-super-vl-120b-a12b"),
+    "GEMINI_API_KEY": ("https://generativelanguage.googleapis.com/v1beta/openai/", "gemini-3.8-flash"),
+    "GOOGLE_CLOUD_PROJECT": ("https://aiplatform.googleapis.com/v1/projects/{project}/locations/global/endpoints/openapi",
+                             "deepseek-ai/deepseek-v4.1-flash-maas"),
+}  # fmt: skip
+MODEL_FIELDS = {  # extra chat-completions fields per model: the least thinking each accepts
+    "gemini-3.8-flash": {"reasoning_effort": "low"},  # can't be turned off; low is its minimum
+    "google/gemini-3.5-flash-lite": {"reasoning_effort": "minimal"},
+    "deepseek-ai/deepseek-v4.1-flash-maas": {"extra_body": {"chat_template_kwargs": {"thinking": False}}},
 }
+EXPLICIT = {"GEMINI_API_KEY", "GOOGLE_CLOUD_PROJECT"}  # paid, no free fallback: only through $MOLLY_LLM_ENDPOINT
+GOOGLE_CLOUD = {"GOOGLE_CLOUD_PROJECT"}  # the variable names a project; requests carry a gcloud access token
+MESSAGES_API = {"AWS_BEARER_TOKEN_BEDROCK"}  # Claude's Messages API; the others speak chat completions
+PRICES = {  # USD per 1M input / output tokens (output includes thinking)
+    "anthropic.claude-haiku-5-5": (0.10, 0.50),  # prompts up to 100K tokens
+    "gemini-3.8-flash": (0.75, 3.75),  # introductory, through 2026-12-31 ($1.50 / $7.50 after)
+    "google/gemini-3.5-flash-lite": (0.30, 2.50),
+    "deepseek-ai/deepseek-v4.1-flash-maas": (0.30, 1.20),
+}
+JSON_ONLY = "Answer with one JSON object and nothing else."
+
+_spent = {"usd": 0.0, "calls": 0, "input_tokens": 0, "output_tokens": 0, "unanswered": 0}  # this process
+_spent_lock = threading.Lock()
+
+
+class BudgetExceeded(RuntimeError):
+    pass
+
+
+def spent() -> dict:
+    """What this process's requests have cost so far (models in `PRICES` only)."""
+    with _spent_lock:
+        return dict(_spent)
+
+
+def _gcloud(*args: str) -> str:
+    return subprocess.run(["gcloud", *args], capture_output=True, text=True, check=True).stdout.strip()
 
 
 def api_keys(var: str) -> list[str]:
@@ -48,16 +93,36 @@ class LLM:
         workers: int | None = None,  # requests in flight (default: 8 per key; more trips rate limits)
         temperature: float | None = None,  # None: the endpoint's default (reasoning models need it)
         attempts: int = 3,
+        budget: float | None = None,  # USD this process may spend (default: $MOLLY_LLM_BUDGET, else no cap)
     ) -> None:
-        from openai import OpenAI
-
-        env = next((k for k in ENDPOINTS if api_keys(k)), "OPENAI_API_KEY")
+        implicit = (k for k in ENDPOINTS if k not in EXPLICIT and api_keys(k))
+        env = os.environ.get("MOLLY_LLM_ENDPOINT") or next(implicit, "OPENAI_API_KEY")
         default_url, default_model = ENDPOINTS[env]
         self.model = model or os.environ.get("MOLLY_LLM_MODEL", default_model)
-        base_url = base_url or os.environ.get("OPENAI_BASE_URL") or default_url
+        self.request_fields = MODEL_FIELDS.get(self.model, {})
         keys = [api_key] if api_key else api_keys(env) or [None]  # None: the client's own error
+        self.messages_api = env in MESSAGES_API
         # Free tiers queue or rate-limit bursts: retry with backoff rather than fail a long run.
-        self.clients = [OpenAI(base_url=base_url, api_key=key, max_retries=8) for key in keys]
+        if self.messages_api:
+            from anthropic import Anthropic, RateLimitError
+
+            base_url = base_url or default_url.format(region=os.environ.get("AWS_REGION", "us-east-1"))
+            self.clients = [Anthropic(base_url=base_url, api_key=key, max_retries=8) for key in keys]
+        elif env in GOOGLE_CLOUD:
+            from openai import OpenAI, RateLimitError
+
+            base_url = base_url or default_url.format(project=keys[0] or _gcloud("config", "get-value", "project"))
+            token, self._token_time = _gcloud("auth", "application-default", "print-access-token"), time.time()
+            self.clients = [OpenAI(base_url=base_url, api_key=token, max_retries=8)]
+        else:
+            from openai import OpenAI, RateLimitError
+
+            base_url = base_url or os.environ.get("OPENAI_BASE_URL") or default_url
+            self.clients = [OpenAI(base_url=base_url, api_key=key, max_retries=8) for key in keys]
+        self._rate_limited = RateLimitError
+        self.google_cloud = env in GOOGLE_CLOUD
+        env_budget = os.environ.get("MOLLY_LLM_BUDGET")
+        self.budget = budget if budget is not None else float(env_budget) if env_budget else None
         self._turns = itertools.count()
         self.workers = workers or 8 * len(self.clients)
         self.temperature, self.attempts = temperature, attempts
@@ -70,7 +135,9 @@ class LLM:
                 self._cache[entry["key"]] = entry["value"]
 
     def json(self, prompt: str, system: str | None = None, variant: int = 0) -> dict:
-        """One JSON object answering `prompt` (`variant` asks the same prompt again, uncached)."""
+        """One JSON object answering `prompt` (`variant` asks the same prompt again, uncached). A prompt
+        never answered in JSON comes back as `{}`, uncached and counted in `spent()["unanswered"]`, so
+        one bad reply cannot sink a run of thousands."""
         with self._lock:
             client = self.clients[next(self._turns) % len(self.clients)]
         return self._json(client, prompt, system, variant)
@@ -99,16 +166,18 @@ class LLM:
         key = hashlib.sha1(json.dumps([self.model, system, prompt, self.temperature, variant]).encode()).hexdigest()
         if key in self._cache:
             return self._cache[key]
-        messages = ([{"role": "system", "content": system}] if system else []) + [{"role": "user", "content": prompt}]
-        extra = {} if self.temperature is None else {"temperature": self.temperature}
-        for attempt in range(self.attempts):
-            reply = self._create(client, messages=messages, response_format={"type": "json_object"}, **extra)
+        for _ in range(self.attempts):
+            text = self._complete(client, prompt, system)
             try:
-                value = json.loads(reply.choices[0].message.content)
+                value = json.loads(text[text.index("{") : text.rindex("}") + 1])  # Claude may fence it
                 break
-            except json.JSONDecodeError, TypeError:
-                if attempt + 1 == self.attempts:
-                    raise
+            except ValueError, TypeError:
+                pass
+        else:
+            with _spent_lock:
+                _spent["unanswered"] += 1
+            print(f"LLM: no JSON after {self.attempts} attempts for: {prompt[:80]!r}", file=sys.stderr, flush=True)
+            return {}
         with self._lock:
             self._cache[key] = value
             if self.cache_path:
@@ -117,15 +186,56 @@ class LLM:
                     f.write(json.dumps({"key": key, "value": value}) + "\n")
         return value
 
-    def _create(self, client, **kwargs):
-        """A chat completion that waits out a rate limit, up to ~15 min (free tiers throttle for
-        minutes at a time; the client's own retries cover only short bursts)."""
-        from openai import RateLimitError
+    def _complete(self, client, prompt: str, system: str | None) -> str:
+        """The reply text to one prompt, its cost counted against the budget."""
+        if self.budget is not None and spent()["usd"] >= self.budget:
+            raise BudgetExceeded(f"LLM budget of ${self.budget:.2f} reached: {spent()}")
+        extra = {**self.request_fields, **({} if self.temperature is None else {"temperature": self.temperature})}
+        if self.google_cloud:
+            self._refresh_token()
+        if self.messages_api:
+            reply = self._create(
+                client.messages.create,
+                max_tokens=1024,
+                system=JSON_ONLY if system is None else f"{system}\n\n{JSON_ONLY}",
+                messages=[{"role": "user", "content": prompt}],
+                thinking={"type": "disabled"},
+                **extra,
+            )
+            self._charge(reply.usage.input_tokens, reply.usage.output_tokens)
+            return "".join(block.text for block in reply.content if block.type == "text")
+        messages = ([{"role": "system", "content": system}] if system else []) + [{"role": "user", "content": prompt}]
+        reply = self._create(
+            client.chat.completions.create, messages=messages, response_format={"type": "json_object"}, **extra
+        )
+        if reply.usage:  # total - prompt: the output with any thinking, however the endpoint splits it
+            self._charge(reply.usage.prompt_tokens, reply.usage.total_tokens - reply.usage.prompt_tokens)
+        return reply.choices[0].message.content if reply.choices else ""  # none: e.g. a filtered reply
 
+    def _refresh_token(self) -> None:
+        """A fresh gcloud access token for the clients every 30 min (tokens last an hour)."""
+        with self._lock:
+            if time.time() - self._token_time > 1800:
+                token = _gcloud("auth", "application-default", "print-access-token")
+                for client in self.clients:
+                    client.api_key = token
+                self._token_time = time.time()
+
+    def _charge(self, input_tokens: int, output_tokens: int) -> None:
+        price_in, price_out = PRICES.get(self.model, (0.0, 0.0))
+        with _spent_lock:
+            _spent["usd"] += (input_tokens * price_in + output_tokens * price_out) / 1e6
+            _spent["calls"] += 1
+            _spent["input_tokens"] += input_tokens
+            _spent["output_tokens"] += output_tokens
+
+    def _create(self, create, **kwargs):
+        """A completion that waits out a rate limit, up to ~15 min (free tiers throttle for minutes
+        at a time; the client's own retries cover only short bursts)."""
         for wait in (*(min(60, 5 * 2**k) for k in range(18)), None):
             try:
-                return client.chat.completions.create(model=self.model, **kwargs)
-            except RateLimitError:
+                return create(model=self.model, **kwargs)
+            except self._rate_limited:
                 if wait is None:
                     raise
                 time.sleep(wait * random.uniform(0.5, 1.5))

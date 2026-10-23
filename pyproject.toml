@@ -19,6 +19,7 @@ audio = ["pyloudnorm>=0.1.1", "sounddevice>=0.5.0", "soundfile>=0.13.1", "soxr>=
 # Speaker-aware fine-tuning data + evaluation (the voice-cloning TTS runs in its own uv environment).
 speaker = [
   "molly[audio]",
+  "anthropic>=2.2.0",
   "librosa>=1.0.0",
   "onnxruntime>=1.31.0",
   "openai>=3.37.0",
