@@ -69,6 +69,11 @@ molly eval --adapter runs/speaker/adapter.safetensors --data data/speaker/tokens
     --full-duplex-bench ~/datasets/full-duplex-bench
 ```
 
+On a small GPU, rent the heavy steps: `modal_app.py` runs any of these commands on a Modal H100
+(`modal run modal_app.py --cmd "train ..."`) with `data/` and `runs/` in a volume. Build locally
+with `--stop-after tts`, upload, render, train and play there (`molly speaker eval --stop-after
+play`), then score locally; its docstring lists the commands.
+
 How the data is made (`molly.speaker`):
 
 - **Profiles**: every TEARS clip is cut from its corpus at 16 kHz (one bandwidth for all corpora,

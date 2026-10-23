@@ -1,0 +1,67 @@
+"""Run any `molly` command on a Modal H100, for the GPU-heavy steps (rendering, training, playback).
+
+It runs in a `molly` volume, so the relative paths of local commands work unchanged (`data/...`,
+`runs/...`). The TEARS clips live in a `molly-tears` volume: a command's `--root` (the local
+corpus path) is linked to it, so the TTS outputs, which are cached by clip path, still match.
+Run from the repository root (the image is built from `pyproject.toml` and `uv.lock`):
+
+    modal secret create huggingface HF_TOKEN=...       # PersonaPlex is gated
+    modal volume put molly-tears ~/datasets/tears/clips clips
+    modal volume put molly data/speaker data/speaker    # after `molly speaker build --stop-after tts`
+    modal run modal_app.py --cmd "speaker build --root $HOME/datasets/tears --out data/speaker ..."
+    modal volume get molly runs/speaker runs/speaker
+
+API keys in `.env` go along as a secret, for the LLM calls of `molly eval`.
+"""
+
+import shlex
+from pathlib import Path
+
+import modal
+
+app = modal.App("molly")
+image = (
+    modal.Image.debian_slim(python_version="3.14")
+    .apt_install("build-essential")  # Triton compiles its launchers (torch.compile)
+    .uv_sync(extras=["speaker"])
+    .env({"PYTHONPATH": "/root/src", "HF_HOME": "/hf"})
+    .add_local_dir("src", "/root/src")
+)
+WORK = modal.Volume.from_name("molly", create_if_missing=True)  # data/ and runs/
+CLIPS = modal.Volume.from_name("molly-tears", create_if_missing=True)  # the TEARS clips/
+HF = modal.Volume.from_name("molly-hf", create_if_missing=True)  # Hugging Face cache
+
+
+@app.function(
+    image=image,
+    gpu="H100",
+    cpu=8,
+    memory=32768,
+    timeout=4 * 3600,
+    volumes={"/work": WORK, "/tears": CLIPS, "/hf": HF},
+    secrets=[modal.Secret.from_name("huggingface"), modal.Secret.from_dotenv()],
+)
+def run_molly(cmd: str) -> None:
+    import os
+    import sys
+
+    from molly.cli import main
+
+    args = shlex.split(cmd)
+    if "--root" in args:
+        root = Path(args[args.index("--root") + 1])
+        root.parent.mkdir(parents=True, exist_ok=True)
+        if not root.exists():
+            root.symlink_to("/tears")
+    os.chdir("/work")
+    sys.argv = ["molly", *args]
+    try:
+        main()
+    finally:
+        WORK.commit()
+        HF.commit()
+
+
+@app.local_entrypoint()
+def run(cmd: str) -> None:
+    run_molly.remote(cmd)

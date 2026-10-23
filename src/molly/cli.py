@@ -99,6 +99,9 @@ def speaker_eval(args) -> None:
     from .speaker.evaluate import SpeakerEvalConfig, evaluate_speaker
 
     report = evaluate_speaker(_from_dataclass(SpeakerEvalConfig, args))
+    if not report:
+        print(f"stopped after {args.stop_after}: rerun without --stop-after to continue")
+        return
     summary = {"majority_class_accuracy": report["majority"]}
     for variant in ("finetuned", "base", "transcript_only"):
         if variant in report:

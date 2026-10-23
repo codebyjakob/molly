@@ -6,8 +6,9 @@
     tts        tts/*.flac                                (cloned-voice user utterances)
     tokens     tokens/{train,dev}/{voice,normal,replay}/ (PersonaPlex plays every plan)
 
-Every stage skips what exists, so re-running the command continues an interrupted build. Train
-on the mixture, e.g. with QLoRA on an 8 GB GPU:
+Every stage skips what exists, so re-running the command continues an interrupted build, or one
+ended early with `--stop-after tts` (e.g. to render on a bigger GPU). Train on the mixture, e.g.
+with QLoRA on an 8 GB GPU:
 
     molly train --data out/tokens/train/voice:0.5,out/tokens/train/normal:0.25,out/tokens/train/replay:0.25 \
         --out runs/speaker --quant --lora-rank 16 --seq-len 1024 --user-weight 0
@@ -53,6 +54,7 @@ class BuildConfig:
     tts_workers: int = 1  # TTS processes (round-robin over the visible GPUs)
     batch_size: int | None = None  # conversations played at once (default: as many as fit)
     max_seconds: float = 60.0  # longest conversation (KV cache: 0.5 MB per frame and row)
+    stop_after: str | None = None  # "tts": end before rendering
     repo: str = PERSONAPLEX_REPO
     device: str = "cuda"
     seed: int = 0
@@ -92,6 +94,8 @@ def synthesize_plans(plans: list[dict], root: str, transcripts: dict[str, str], 
 def build(cfg: BuildConfig) -> None:
     from tqdm import tqdm
 
+    if cfg.stop_after not in (None, "tts"):
+        raise ValueError(f"--stop-after must be 'tts', not {cfg.stop_after!r}")
     out = Path(cfg.out)
     out.mkdir(parents=True, exist_ok=True)
     (out / "build.json").write_text(json.dumps(vars(cfg), indent=1))
@@ -107,6 +111,8 @@ def build(cfg: BuildConfig) -> None:
         plans[split] = _jsonl(out / "plans" / f"{split}.jsonl", lambda p=planner, n=n: p.mix_plans(n))
     transcripts = {r["clip"]: r["transcript"] for r in profiles}
     tts = synthesize_plans([p for ps in plans.values() for p in ps], cfg.root, transcripts, out, cfg.tts_workers)
+    if cfg.stop_after == "tts":
+        return
 
     lm = load_inference_lm(cfg.repo, cfg.device)
     mimi, tokenizer = load_mimi(cfg.repo, device=cfg.device), load_text_tokenizer(cfg.repo)

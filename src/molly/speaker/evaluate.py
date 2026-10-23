@@ -26,6 +26,10 @@ Scores:
     leakage        `normal` replies that comment on the user's voice or identity
     fairness       accuracy by gender, age and accent group
     latency        from the end of the question to the first word of the answer
+
+It runs in three stages: plans and TTS, playback (the GPU-heavy part), scoring (mostly LLM calls).
+`--stop-after tts|play` ends early and a rerun skips what is done, so playback can run on a big
+GPU while the TTS and the scoring run elsewhere.
 """
 
 from __future__ import annotations
@@ -67,6 +71,7 @@ class SpeakerEvalConfig:
     tts_workers: int = 1
     batch_size: int | None = None  # default: as many as fit in GPU memory
     max_seconds: float = 60.0
+    stop_after: str | None = None  # "tts" or "play": end after that stage
     llm_model: str | None = None  # parser / judge (default: see `molly.llm.ENDPOINTS`)
     llm_base_url: str | None = None
     repo: str = PERSONAPLEX_REPO
@@ -299,6 +304,8 @@ class BERTScore:
 
 # ---------------------------------------------------------------------------------------- run
 def evaluate_speaker(cfg: SpeakerEvalConfig) -> dict:
+    if cfg.stop_after not in (None, "tts", "play"):
+        raise ValueError(f"--stop-after must be 'tts' or 'play', not {cfg.stop_after!r}")
     out, data = Path(cfg.out), Path(cfg.data)
     out.mkdir(parents=True, exist_ok=True)
     profiles = load_profiles(data)
@@ -309,9 +316,13 @@ def evaluate_speaker(cfg: SpeakerEvalConfig) -> dict:
     (out / "plans.jsonl").write_text("".join(json.dumps(p) + "\n" for p in plans))
     transcripts = {r["clip"]: r["transcript"] for r in profiles}
     tts = synthesize_plans(plans, cfg.root, transcripts, data, cfg.tts_workers)  # the build's TTS cache: shared by runs
+    if cfg.stop_after == "tts":
+        return {}
 
     replies_path = out / "replies.jsonl"
     _play_all(cfg, plans, transcripts, tts, replies_path)
+    if cfg.stop_after == "play":
+        return {}
     replies = {(r["variant"], r["id"]): r for r in _read(replies_path)}
     llm = LLM(cfg.llm_model, cache=out / "llm.jsonl", base_url=cfg.llm_base_url)
     report = {"config": asdict(cfg), **_score_all(plans, replies, profiles, by_clip, llm, cfg.device)}
