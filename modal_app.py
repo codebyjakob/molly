@@ -6,12 +6,13 @@ corpus path) is linked to it, so the TTS outputs, which are cached by clip path,
 Run from the repository root (the image is built from `pyproject.toml` and `uv.lock`):
 
     modal secret create huggingface HF_TOKEN=...       # PersonaPlex is gated
-    modal volume put molly-tears ~/datasets/tears/clips clips
-    modal volume put molly data/speaker data/speaker    # after `molly speaker build --stop-after tts`
+    modal volume put molly-tears ~/datasets/tears/clips clips    # after `molly speaker build --stop-after clips`
+    modal volume put molly-tears ~/datasets/tears/voxceleb2/vox2_meta.csv voxceleb2/vox2_meta.csv
+    modal volume put molly data/speaker data/speaker    # e.g. a text bank made locally
     modal run modal_app.py --cmd "speaker build --root $HOME/datasets/tears --out data/speaker ..."
     modal volume get molly runs/speaker runs/speaker
 
-API keys in `.env` go along as a secret, for the LLM calls of `molly eval`.
+API keys in `.env` go along as a secret, for LLM calls (the text bank, `molly eval`'s judge).
 """
 
 import shlex
@@ -24,7 +25,8 @@ image = (
     modal.Image.debian_slim(python_version="3.14")
     .apt_install("build-essential")  # Triton compiles its launchers (torch.compile)
     .uv_sync(extras=["speaker"])
-    .env({"PYTHONPATH": "/root/src", "HF_HOME": "/hf"})
+    .run_commands("ln -s /.uv/uv /usr/local/bin/uv")  # the TTS worker runs in its own `uv run` env
+    .env({"PYTHONPATH": "/root/src", "HF_HOME": "/hf", "PYTHON_CPU_COUNT": "8"})  # process pools: 8 cores
     .add_local_dir("src", "/root/src")
 )
 WORK = modal.Volume.from_name("molly", create_if_missing=True)  # data/ and runs/

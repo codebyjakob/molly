@@ -214,10 +214,11 @@ def build_profiles(
     max_speakers: int | None = None,
     seed: int = 0,
     device: str = "cuda",
+    clips_only: bool = False,
 ) -> list[dict]:
     """TEARS -> `out/profiles.jsonl` (+ `profiles.meta.json`): pick up to `max_clips` clips per
     speaker (TIMIT has 10, all kept) and, for pilot runs, `max_speakers` speakers per corpus;
-    extract, measure, split and bin."""
+    extract, measure, split and bin. `clips_only`: extract and stop (nothing is written to `out`)."""
     root, out = Path(root), Path(out)
     rng = np.random.default_rng(seed)
     genders = voxceleb2_genders(root)
@@ -240,6 +241,8 @@ def build_profiles(
                 labels.setdefault("gender", genders[row["speaker"]["id"]])
             records.append({"clip": row["audio_path"], "speaker": speaker, "corpus": corpus, "labels": labels})
     extract_clips(root, [r["clip"] for r in records])
+    if clips_only:
+        return records
     out.mkdir(parents=True, exist_ok=True)
     measure(records, root, out / "measures.jsonl", device)
     assign_splits(records, seed)

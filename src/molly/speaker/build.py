@@ -7,8 +7,9 @@
     tokens     tokens/{train,dev}/{voice,normal,replay}/ (PersonaPlex plays every plan)
 
 Every stage skips what exists, so re-running the command continues an interrupted build, or one
-ended early with `--stop-after tts` (e.g. to render on a bigger GPU). Train on the mixture, e.g.
-with QLoRA on an 8 GB GPU:
+ended early with `--stop-after clips` (only the clips cut from the corpora) or `--stop-after tts`
+(before rendering), e.g. to run the GPU stages on a bigger machine. Train on the mixture, e.g. with
+QLoRA on an 8 GB GPU:
 
     molly train --data out/tokens/train/voice:0.5,out/tokens/train/normal:0.25,out/tokens/train/replay:0.25 \
         --out runs/speaker --quant --lora-rank 16 --seq-len 1024 --user-weight 0
@@ -54,7 +55,7 @@ class BuildConfig:
     tts_workers: int = 1  # TTS processes (round-robin over the visible GPUs)
     batch_size: int | None = None  # conversations played at once (default: as many as fit)
     max_seconds: float = 60.0  # longest conversation (KV cache: 0.5 MB per frame and row)
-    stop_after: str | None = None  # "tts": end before rendering
+    stop_after: str | None = None  # "clips": end after extracting them; "tts": end before rendering
     repo: str = PERSONAPLEX_REPO
     device: str = "cuda"
     seed: int = 0
@@ -94,16 +95,19 @@ def synthesize_plans(plans: list[dict], root: str, transcripts: dict[str, str], 
 def build(cfg: BuildConfig) -> None:
     from tqdm import tqdm
 
-    if cfg.stop_after not in (None, "tts"):
-        raise ValueError(f"--stop-after must be 'tts', not {cfg.stop_after!r}")
+    if cfg.stop_after not in (None, "clips", "tts"):
+        raise ValueError(f"--stop-after must be 'clips' or 'tts', not {cfg.stop_after!r}")
     out = Path(cfg.out)
     out.mkdir(parents=True, exist_ok=True)
     (out / "build.json").write_text(json.dumps(vars(cfg), indent=1))
     if (out / "profiles.jsonl").exists():
         profiles = load_profiles(out)
     else:
-        profiles = build_profiles(cfg.root, out, cfg.max_clips, cfg.max_speakers, cfg.seed, cfg.device)
+        clips_only = cfg.stop_after == "clips"
+        profiles = build_profiles(cfg.root, out, cfg.max_clips, cfg.max_speakers, cfg.seed, cfg.device, clips_only)
         torch.cuda.empty_cache()  # Whisper is gone; the TTS runs in its own process next
+    if cfg.stop_after == "clips":
+        return
     bank = text_bank(out, cfg.llm, cfg.llm_model, cfg.llm_base_url)
     plans = {}
     for split, n in (("train", cfg.train), ("dev", cfg.dev)):
