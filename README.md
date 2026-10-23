@@ -58,6 +58,7 @@ accent, ethnicity, height, weight, education and nationality labels), without lo
 uv sync --extra speaker
 molly speaker download --root ~/datasets/tears                       # ~75 GB of corpus archives
 echo NVIDIA_API_KEY=... > .env   # or OPENAI_API_KEY (+ OPENAI_BASE_URL); MOLLY_LLM_MODEL overrides the model
+                                 # NVIDIA_API_KEY_1, NVIDIA_API_KEY_2, ...: the keys share the requests
 molly speaker build --root ~/datasets/tears --out data/speaker        # resumable; --max-speakers 3 for a pilot
 molly train --data data/speaker/tokens/train/voice:0.5,data/speaker/tokens/train/normal:0.25,data/speaker/tokens/train/replay:0.25 \
     --out runs/speaker --quant --lora-rank 16 --seq-len 1024 --user-weight 0    # keeps adapter_<step>.safetensors
