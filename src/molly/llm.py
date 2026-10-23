@@ -18,8 +18,10 @@ import hashlib
 import itertools
 import json
 import os
+import random
 import re
 import threading
+import time
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -43,7 +45,7 @@ class LLM:
         cache: str | Path | None = None,
         base_url: str | None = None,
         api_key: str | None = None,
-        workers: int | None = None,  # requests in flight (default: 16 per key; more trips rate limits)
+        workers: int | None = None,  # requests in flight (default: 8 per key; more trips rate limits)
         temperature: float | None = None,  # None: the endpoint's default (reasoning models need it)
         attempts: int = 3,
     ) -> None:
@@ -57,7 +59,7 @@ class LLM:
         # Free tiers queue or rate-limit bursts: retry with backoff rather than fail a long run.
         self.clients = [OpenAI(base_url=base_url, api_key=key, max_retries=8) for key in keys]
         self._turns = itertools.count()
-        self.workers = workers or 16 * len(self.clients)
+        self.workers = workers or 8 * len(self.clients)
         self.temperature, self.attempts = temperature, attempts
         self.cache_path = Path(cache) if cache else None
         self._cache: dict[str, dict] = {}
@@ -100,9 +102,7 @@ class LLM:
         messages = ([{"role": "system", "content": system}] if system else []) + [{"role": "user", "content": prompt}]
         extra = {} if self.temperature is None else {"temperature": self.temperature}
         for attempt in range(self.attempts):
-            reply = client.chat.completions.create(
-                model=self.model, messages=messages, response_format={"type": "json_object"}, **extra
-            )
+            reply = self._create(client, messages=messages, response_format={"type": "json_object"}, **extra)
             try:
                 value = json.loads(reply.choices[0].message.content)
                 break
@@ -116,3 +116,16 @@ class LLM:
                 with self.cache_path.open("a") as f:
                     f.write(json.dumps({"key": key, "value": value}) + "\n")
         return value
+
+    def _create(self, client, **kwargs):
+        """A chat completion that waits out a rate limit, up to ~15 min (free tiers throttle for
+        minutes at a time; the client's own retries cover only short bursts)."""
+        from openai import RateLimitError
+
+        for wait in (*(min(60, 5 * 2**k) for k in range(18)), None):
+            try:
+                return client.chat.completions.create(model=self.model, **kwargs)
+            except RateLimitError:
+                if wait is None:
+                    raise
+                time.sleep(wait * random.uniform(0.5, 1.5))

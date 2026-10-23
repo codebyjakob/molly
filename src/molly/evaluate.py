@@ -12,6 +12,8 @@
                after Atwany et al., 2025), DNSMOS P.835, and WavLM speaker similarity of the
                agent's audio to its voice prompt (voice drift)
     roles      PersonaPlex-style role prompts; an LLM judges base vs fine-tuned replies pairwise
+    her        HER alone, for the replies a finished `speech` run saved (`heard.json`): e.g. play
+               on a rented GPU with `--no-llm`, judge later (no model is loaded)
 
 `full_duplex_bench` mirrors the Full-Duplex-Bench data once per model (`<out>/full_duplex_bench/base`,
 `.../finetuned`) and writes `output.wav` next to every `input.wav`, for the benchmark's own scorer
@@ -239,9 +241,10 @@ class SpeakerEncoder:
 
 
 def speech_quality(
-    mimi, tokenizer, sims: list[Simulated], voice_wav: np.ndarray, asr, encoder: SpeakerEncoder, llm=None
-) -> dict[str, float]:
-    """Scores the agent's replies of `sims` (`voice_wav`: the agent's 24 kHz voice prompt)."""
+    mimi, tokenizer, sims: list[Simulated], voice_wav: np.ndarray, asr, encoder: SpeakerEncoder
+) -> tuple[dict[str, float], list[tuple[str, str]]]:
+    """Scores the agent's replies of `sims` (`voice_wav`: the agent's 24 kHz voice prompt), and the
+    text of each reply with what ASR heard of it, for `her_rate`."""
     import soxr
     from torchmetrics.functional.audio.dnsmos import deep_noise_suppression_mean_opinion_score as dnsmos
 
@@ -255,17 +258,20 @@ def speech_quality(
                 # The audio lags its text by about a frame; keep a little tail.
                 clips.append(soxr.resample(audio[a * FRAME_SIZE : (b + 3) * FRAME_SIZE], SAMPLE_RATE, ASR_RATE))
     if not clips:
-        return {}
+        return {}, []
     heard = asr(clips)
     mos = torch.stack([dnsmos(torch.from_numpy(c), ASR_RATE, False) for c in clips])  # p808, sig, bak, ovrl
     prompt = encoder(soxr.resample(voice_wav, SAMPLE_RATE, ASR_RATE))
     out = {"replies": len(clips), "wer": wer(texts, heard)}
     out |= {f"dnsmos_{k}": float(mos[:, i].mean()) for i, k in enumerate(("p808", "sig", "bak", "ovrl"))}
     out["speaker_similarity"] = float(np.mean([float(encoder(c) @ prompt) for c in clips]))
-    if llm is not None:
-        verdicts = llm.map([_HER_PROMPT.format(ref=t, hyp=h) for t, h in zip(texts, heard, strict=True)])
-        out["her"] = float(np.mean([v.get("label") == "hallucination" for v in verdicts]))
-    return out
+    return out, list(zip(texts, heard, strict=True))
+
+
+def her_rate(llm, pairs: list[tuple[str, str]]) -> float:
+    """HER: the share of (intended, heard) replies an LLM labels a hallucination."""
+    verdicts = llm.map([_HER_PROMPT.format(ref=text, hyp=heard) for text, heard in pairs])
+    return float(np.mean([v.get("label") == "hallucination" for v in verdicts]))
 
 
 # ------------------------------------------------------------------------------- role following
@@ -401,6 +407,8 @@ def evaluate(cfg: EvalConfig) -> dict:
     out = Path(cfg.out)
     out.mkdir(parents=True, exist_ok=True)
     tasks = set(cfg.tasks.split(","))
+    if tasks == {"her"}:
+        return judge_her(cfg)
     # Inputs first: the TTS needs the GPU before the LM takes it.
     qa = {name: load_spoken_qa(name, cfg.qa_limit) for name in QA_SETS} if tasks & {"qa", "duplex", "speech"} else {}
     roles = "roles" in tasks and cfg.llm and cfg.adapter
@@ -418,9 +426,25 @@ def evaluate(cfg: EvalConfig) -> dict:
     if "speech" in tasks:
         asr, encoder = ASR(device=cfg.device), SpeakerEncoder(cfg.device)
         voice_wav = mimi.decode(voice[None].to(mimi.device))[0, 0].float().cpu().numpy()
+        heard = {}
         for name, done in sims.items():
-            report[name]["speech"] = speech_quality(mimi, tokenizer, done, voice_wav, asr, encoder, llm)
+            report[name]["speech"], heard[name] = speech_quality(mimi, tokenizer, done, voice_wav, asr, encoder)
+        (out / "heard.json").write_text(json.dumps(heard))
+        if llm:
+            for name, pairs in heard.items():
+                report[name]["speech"]["her"] = her_rate(llm, pairs)
     if role_replies.keys() == {"finetuned", "base"}:
         report["roles"] = judge_roles(llm, role_replies, cfg.seed)
+    (out / "general.json").write_text(json.dumps(report, indent=1))
+    return report
+
+
+def judge_her(cfg: EvalConfig) -> dict:
+    """HER for the replies a finished `speech` run saved in `cfg.out`; updates its `general.json`."""
+    out = Path(cfg.out)
+    report = json.loads((out / "general.json").read_text())
+    llm = LLM(cfg.llm_model, cache=out / "llm.jsonl", base_url=cfg.llm_base_url)
+    for name, pairs in json.loads((out / "heard.json").read_text()).items():
+        report[name]["speech"]["her"] = her_rate(llm, pairs)
     (out / "general.json").write_text(json.dumps(report, indent=1))
     return report
