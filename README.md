@@ -103,10 +103,13 @@ TIMIT is LDC93S1: `download` fetches an unofficial copy, so its use needs an LDC
 
 `molly speaker eval` plays held-out conversations with the fine-tuned and the base model under
 these conditions: clean, multi-turn, noise, reverb, pitch / tempo probes, TIMIT SA1/SA2 and
-ordinary questions. An LLM parses each answer, which is then scored with per-attribute accuracy,
-macro-F1 and off-by-one, against majority-class and transcript-only baselines. It also reports
-claims and BERTScore on descriptions, consistency across clips, whether the probes move the right
-attribute, unprompted voice comments, fairness by group, and latency. `molly eval` covers what
+ordinary questions. An LLM parses each answer. Questions about one attribute are scored on it
+(answer rate, accuracy, accuracy of the answers given, macro-F1, off-by-one), against majority-class
+and transcript-only baselines; descriptions are scored only on the attributes they mention
+(precision, against the majority label on the same attributes), so skipping one is fine. It also
+reports how often the model answers at all, claims and BERTScore on descriptions, consistency across
+clips, whether the probes move the right attribute, unprompted voice comments, fairness by group,
+and latency. `molly eval` covers what
 must not break: CE and KL drift from the base, spoken QA, turn-taking, WER, HER, DNSMOS, speaker
 similarity, role following, and Full-Duplex-Bench outputs. Given an adapter, both commands play the
 base model too, at the same precision. `molly speaker eval` skips the answers already in `--out`,

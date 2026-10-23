@@ -102,11 +102,13 @@ def speaker_eval(args) -> None:
     if not report:
         print(f"stopped after {args.stop_after}: rerun without --stop-after to continue")
         return
-    summary = {"majority_class_accuracy": report["majority"]}
+    summary = {"majority": {"targeted_accuracy": report["majority"]["targeted_accuracy"]}}
+    keys = ("replied", "targeted_accuracy", "describe", "consistency", "leakage", "latency_median_s")
+    described = ("says_anything", "attributes_mentioned", "precision", "majority_precision")
     for variant in ("finetuned", "base", "transcript_only"):
-        if variant in report:
-            keys = ("mean_accuracy", "describe", "consistency", "leakage", "latency_median_s")
-            summary[variant] = {k: report[variant][k] for k in keys if k in report[variant]}
+        if r := report.get(variant):
+            summary[variant] = {k: r[k] for k in keys if k in r}
+            summary[variant]["described"] = {c: {k: d[k] for k in described} for c, d in r["described"].items()}
     print(json.dumps(summary, indent=1))
     print(f"full report: {Path(args.out) / 'speaker.json'}")
 

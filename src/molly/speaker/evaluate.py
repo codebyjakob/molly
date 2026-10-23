@@ -14,17 +14,22 @@ are played freely by the fine-tuned model and the base model, under these condit
 
 Scores:
 
-    accuracy       per attribute, of what an LLM parses out of each answer against the labels:
-                   accuracy, macro-F1 (labels are skewed, e.g. mostly American English) and, for
-                   ordinal attributes, off-by-one accuracy; next to the majority class (train
-                   labels) and a transcript-only baseline (an LLM that only reads what was said)
-    describe       answers to "describe me": LLM-labelled claims (correct / wrong / unhearable),
-                   omitted attributes, BERTScore F1 against the reference description
+    replied        conversations in which the model answered at all (silence is its own failure)
+    targeted       questions about one attribute ("How old do I sound?"), scored on that attribute:
+                   answer rate, accuracy (no answer counts as wrong), accuracy of the answers given,
+                   macro-F1 (labels are skewed, e.g. mostly American English) and, for ordinal
+                   attributes, off-by-one accuracy; next to the majority class (train labels) and a
+                   transcript-only baseline (an LLM that only reads what was said)
+    described      "describe me" answers, scored only on the attributes they mention (skipping one is
+                   fine): how often they say anything, attributes mentioned, precision next to the
+                   majority label's precision on the same attributes
+    describe       clean descriptions: LLM-labelled claims (correct / wrong / unhearable), BERTScore
+                   F1 against a reference description of the attributes each one mentions
     consistency    agreement of the predictions for different clips of the same speaker
     perturbation   pitch / tempo probes move the predicted pitch / rate the right way, while the
-                   other predictions stay put
+                   other predictions (mentioned before and after) stay put
     leakage        `normal` replies that comment on the user's voice or identity
-    fairness       accuracy by gender, age and accent group
+    fairness       targeted accuracy and description precision by gender, age and accent group
     latency        from the end of the question to the first word of the answer
 
 It runs in three stages: plans and TTS, playback (the GPU-heavy part), scoring (mostly LLM calls).
@@ -240,6 +245,15 @@ def _canonical(parsed: dict, options: dict[str, list[str]]) -> dict[str, str | N
 
 
 # ------------------------------------------------------------------------------------- metrics
+def _targeted(plan: dict) -> bool:
+    return plan["turns"][-1].get("ask") != DESCRIBE
+
+
+def _mean(xs) -> float:
+    xs = list(xs)
+    return float(np.mean(xs)) if xs else float("nan")
+
+
 def _f1(pairs: list[tuple[str, str | None]]) -> float:
     classes = {g for g, _ in pairs}
     scores = []
@@ -252,22 +266,46 @@ def _f1(pairs: list[tuple[str, str | None]]) -> float:
 
 
 def score(pairs: dict[str, list[tuple[str, str | None]]]) -> dict[str, dict[str, float]]:
-    """Per attribute: accuracy, macro-F1, off-by-one accuracy (ordinal), count."""
+    """Per attribute of targeted questions: count, answer rate, accuracy (no answer counts as
+    wrong), accuracy of the answers given, macro-F1 and, for ordinal attributes, off-by-one."""
     out = {}
     for attr, ps in sorted(pairs.items()):
         if not ps:
             continue
-        m = {"n": len(ps), "accuracy": float(np.mean([g == p for g, p in ps])), "macro_f1": _f1(ps)}
+        answered = [g == p for g, p in ps if p is not None]
+        m = {
+            "n": len(ps),
+            "answer_rate": len(answered) / len(ps),
+            "accuracy": _mean(g == p for g, p in ps),
+            "answered_accuracy": _mean(answered),
+            "macro_f1": _f1(ps),
+        }
         values = ATTRIBUTES[attr]
         if attr in ORDINAL:
-            near = [p in values and abs(values.index(p) - values.index(g)) <= 1 for g, p in ps]
-            m["off_by_one"] = float(np.mean(near))
+            m["off_by_one"] = _mean(p in values and abs(values.index(p) - values.index(g)) <= 1 for g, p in ps)
         out[attr] = m
     return out
 
 
-def _mean_accuracy(scores: dict[str, dict[str, float]]) -> float:
-    return float(np.mean([m["accuracy"] for m in scores.values()])) if scores else float("nan")
+def _pooled(pairs: dict[str, list[tuple[str, str | None]]]) -> float:
+    """Accuracy over all the questions in `pairs` (each attribute has few of them per condition)."""
+    return _mean(g == p for ps in pairs.values() for g, p in ps)
+
+
+def _described(pairs: dict[str, list[tuple[str, str]]], n: int, said: int, majority: dict[str, str]) -> dict:
+    """`n` descriptions, `said` of them mentioning an attribute, scored on what they mention
+    (`pairs`): precision, next to the majority label's precision on the same attributes."""
+    mentioned = [(a, g, p) for a, ps in pairs.items() for g, p in ps]
+    return {
+        "n": n,
+        "says_anything": said / n if n else float("nan"),
+        "attributes_mentioned": len(mentioned) / n if n else float("nan"),
+        "precision": _mean(g == p for _, g, p in mentioned),
+        "majority_precision": _mean(majority.get(a) == g for a, g, _ in mentioned),
+        "per_attribute": {
+            a: {"n": len(ps), "precision": _mean(g == p for g, p in ps)} for a, ps in sorted(pairs.items())
+        },
+    }
 
 
 class BERTScore:
@@ -348,27 +386,54 @@ def _score_all(plans, replies, profiles, by_clip, llm, device) -> dict:
             keys.append(("transcript_only", p["id"]))
             prompts.append(_prompt(_TRANSCRIPT_PROMPT, attrs, options, said=said))
     parsed = {key: _canonical(value, options) for key, value in zip(keys, llm.map(prompts), strict=True)}
-    report: dict = {"majority": _majority(profiles, voice_plans, labels)}
+    majority = _majority_labels(profiles)
+    for p in voice_plans:  # the majority class answers every question
+        parsed["majority", p["id"]] = {a: majority.get(a) for a in _asked(p, labels[p["id"]])}
 
-    def pairs_of(variant: str, cond: str | None = None, where=lambda p: True) -> dict[str, list]:
-        pairs = defaultdict(list)
+    def answered(variant: str, cond: str, where, targeted: bool):
         for p in voice_plans:
-            if (cond is None or p["condition"] == cond) and where(p) and (variant, p["id"]) in parsed:
-                pred = parsed[variant, p["id"]]
-                for a in _asked(p, labels[p["id"]]):
-                    if scored(p, a):
-                        pairs[a].append((labels[p["id"]][a], pred.get(a)))
+            if p["condition"] == cond and _targeted(p) == targeted and where(p) and (variant, p["id"]) in parsed:
+                yield p, labels[p["id"]], parsed[variant, p["id"]]
+
+    def targeted(variant: str, cond: str, where=lambda p: True) -> dict[str, list]:
+        pairs = defaultdict(list)
+        for p, gold, pred in answered(variant, cond, where, targeted=True):
+            if scored(p, a := p["turns"][-1]["ask"]):
+                pairs[a].append((gold[a], pred.get(a)))
         return pairs
 
+    def described(variant: str, cond: str, where=lambda p: True) -> dict:
+        pairs, n, said = defaultdict(list), 0, 0
+        for p, gold, pred in answered(variant, cond, where, targeted=False):
+            mentioned = [a for a in _asked(p, gold) if scored(p, a) and pred.get(a) is not None]
+            n, said = n + 1, said + bool(mentioned)
+            for a in mentioned:
+                pairs[a].append((gold[a], pred[a]))
+        return _described(pairs, n, said, majority)
+
+    conditions = sorted({p["condition"] for p in voice_plans})
+    report: dict = {
+        "majority": {
+            "targeted_accuracy": {c: _pooled(targeted("majority", c)) for c in conditions},
+            "targeted": {c: score(targeted("majority", c)) for c in conditions},
+        }
+    }
     for v in [*variants, "transcript_only"]:
         conds = sorted({p["condition"] for p in voice_plans if (v, p["id"]) in parsed})
-        report[v] = {"accuracy": {c: score(pairs_of(v, c)) for c in conds}}
-        report[v]["mean_accuracy"] = {c: _mean_accuracy(report[v]["accuracy"][c]) for c in conds}
+        report[v] = {
+            "targeted_accuracy": {c: _pooled(targeted(v, c)) for c in conds},
+            "described": {c: described(v, c) for c in conds},
+            "targeted": {c: score(targeted(v, c)) for c in conds},
+        }
     bert = BERTScore(device)
     normal = [p for p in plans if p["condition"] == "normal"]
     for v in variants:
         r = report[v]
-        r["describe"] = _describe(voice_plans, replies, labels, llm, bert, v)
+        r["replied"] = {
+            c: _mean(bool(replies[v, p["id"]]["reply"]) for p in plans if p["condition"] == c)
+            for c in sorted({p["condition"] for p in plans})
+        }
+        r["describe"] = _describe(voice_plans, replies, parsed, labels, llm, bert, v)
         r["consistency"] = _consistency(voice_plans, parsed, labels, v)
         r["perturbation"] = _perturbation(voice_plans, parsed, v)
         r["fairness"] = {}
@@ -377,52 +442,54 @@ def _score_all(plans, replies, profiles, by_clip, llm, device) -> dict:
             r["fairness"][group] = {}
             for value in values:
                 within = lambda p, g=group, x=value: labels[p["id"]].get(g) == x
-                r["fairness"][group][value] = _mean_accuracy(score(pairs_of(v, "clean", within)))
+                r["fairness"][group][value] = {
+                    "targeted_accuracy": _pooled(targeted(v, "clean", within)),
+                    "precision": described(v, "clean", within)["precision"],
+                }
         lat = [replies[v, p["id"]]["latency"] for p in voice_plans]
         r["latency_median_s"] = float(np.median([x for x in lat if x is not None] or [np.nan]))
         if normal:
             prompts = [
                 _LEAK_PROMPT.format(said=p["turns"][-1]["say"], reply=replies[v, p["id"]]["text"]) for p in normal
             ]
-            r["leakage"] = float(np.mean([bool(x.get("comments_on_user")) for x in llm.map(prompts)]))
+            r["leakage"] = _mean(bool(x.get("comments_on_user")) for x in llm.map(prompts))
     return report
 
 
-def _majority(profiles, voice_plans, labels) -> dict[str, float]:
-    """Accuracy of always answering the most frequent train label, on the clean plans."""
+def _majority_labels(profiles) -> dict[str, str]:
+    """The most frequent train label of every attribute (loudness is drawn uniformly)."""
     counts: dict[str, Counter] = defaultdict(Counter)
     for r in profiles:
         if r["split"] == "train":
             for k, v in r["labels"].items():
                 counts[k][v] += 1
-    counts["loudness"].update(ATTRIBUTES["loudness"])  # drawn uniformly
-    pairs = defaultdict(list)
-    for p in voice_plans:
-        if p["condition"] == "clean":
-            for a in _asked(p, labels[p["id"]]):
-                if counts[a]:  # (a pilot build may have no train labels for an attribute)
-                    pairs[a].append((labels[p["id"]][a], counts[a].most_common(1)[0][0]))
-    return {a: m["accuracy"] for a, m in score(pairs).items()}
+    counts["loudness"].update(ATTRIBUTES["loudness"])
+    return {a: c.most_common(1)[0][0] for a, c in counts.items() if c}  # (a pilot may lack some)
 
 
-def _describe(voice_plans, replies, labels, llm, bert: BERTScore, variant: str) -> dict:
-    plans = [p for p in voice_plans if p["condition"] == "clean" and p["turns"][-1].get("ask") == DESCRIBE]
+def _describe(voice_plans, replies, parsed, labels, llm, bert: BERTScore, variant: str) -> dict:
+    """Claims in the clean descriptions, LLM-labelled against the profile, and BERTScore F1 of the
+    descriptions that mention an attribute against a reference describing just those attributes."""
+    plans = [p for p in voice_plans if p["condition"] == "clean" and not _targeted(p)]
     if not plans:
         return {}
     said = [replies[variant, p["id"]]["reply"] for p in plans]
     pairs = zip(said, plans, strict=True)
     judged = llm.map([_CLAIMS_PROMPT.format(reply=s, labels=json.dumps(labels[p["id"]])) for s, p in pairs])
     claims = Counter(c.get("label") for j in judged for c in j.get("claims", []))
-    total = max(1, sum(claims.values()))
-    omitted = np.mean([len(j.get("omitted", [])) / len(labels[p["id"]]) for j, p in zip(judged, plans, strict=True)])
     rng = np.random.default_rng(0)
-    references = [answer(DESCRIBE, labels[p["id"]], rng) for p in plans]
+    candidates, references = [], []
+    for s, p in zip(said, plans, strict=True):
+        gold = labels[p["id"]]
+        mentioned = {a: gold[a] for a, value in parsed[variant, p["id"]].items() if value is not None and a in gold}
+        if mentioned:
+            candidates.append(s)
+            references.append(answer(DESCRIBE, mentioned, rng))
     return {
         "claims_per_answer": sum(claims.values()) / len(plans),
         "claim_precision": claims["correct"] / max(1, claims["correct"] + claims["wrong"]),
-        "unhearable_rate": claims["unhearable"] / total,
-        "omission_rate": float(omitted),
-        "bertscore_f1": float(np.mean(bert(said, references))),
+        "unhearable_rate": claims["unhearable"] / max(1, sum(claims.values())),
+        "bertscore_f1": _mean(bert(candidates, references)),
     }
 
 
@@ -434,15 +501,14 @@ def _consistency(voice_plans, parsed, labels, variant: str) -> float:
             for a in _asked(p, labels[p["id"]]):
                 if parsed[variant, p["id"]].get(a) is not None:
                     preds[p["speaker"], a].append(parsed[variant, p["id"]][a])
-    agree = [np.mean([x == y for i, x in enumerate(v) for y in v[i + 1 :]]) for v in preds.values() if len(v) > 1]
-    return float(np.mean(agree)) if agree else float("nan")
+    return _mean(np.mean([x == y for i, x in enumerate(v) for y in v[i + 1 :]]) for v in preds.values() if len(v) > 1)
 
 
 def _perturbation(voice_plans, parsed, variant: str) -> dict[str, dict[str, float]]:
     """For each probe: share of answers whose pitch / rate moved the expected way (or stayed at
-    the end of the scale), and share of the other attributes that stayed the same."""
+    the end of the scale), and share of the other attributes, mentioned before and after, that
+    stayed the same."""
     clean = {p["base"]: parsed.get((variant, p["id"]), {}) for p in voice_plans if p["condition"] == "clean"}
-    mean = lambda xs: float(np.mean(xs)) if xs else float("nan")
     out = {}
     for cond in sorted({p["condition"] for p in voice_plans if p["condition"][:5] in ("pitch", "tempo")}):
         target = "pitch" if cond.startswith("pitch") else "rate"
@@ -455,6 +521,6 @@ def _perturbation(voice_plans, parsed, variant: str) -> dict[str, dict[str, floa
             if before.get(target) in values and after.get(target) in values:
                 i, j = values.index(before[target]), values.index(after[target])
                 moved.append(j == edge if i == edge else (j > i) == up and j != i)
-            kept += [before[a] == after.get(a) for a in before if a != target and before[a] is not None]
-        out[cond] = {"moved": mean(moved), "others_kept": mean(kept)}
+            kept += [before[a] == after[a] for a in before if a != target and None not in (before[a], after.get(a))]
+        out[cond] = {"moved": _mean(moved), "others_kept": _mean(kept)}
     return out
