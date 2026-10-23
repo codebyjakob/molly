@@ -12,6 +12,11 @@ text + agent Mimi codes. Improvements over the reference `LMGen`:
 
 Delay bookkeeping uses a small sliding window of token rows in the *step* domain: row `n` holds
 what step `n` consumes as target, i.e. stream `s` of aligned frame `n - d_s`.
+
+The text stream of each batch row can be steered per step (`text_mode`): sampled (`TEXT_FREE`),
+forced (`TEXT_FORCE`), or `TEXT_SPEAK`: the model decides *when* to speak (it samples PAD, EPAD
+or a word token as usual) and the caller decides *what*: a sampled word token is replaced by the
+given one. That lets the model narrate a script at its own pace (`molly.simulate`).
 """
 
 from __future__ import annotations
@@ -21,9 +26,12 @@ from dataclasses import dataclass
 import torch
 from torch import Tensor
 
+from .config import TEXT_EPAD, TEXT_PAD
 from .lm import DuplexLM
 from .prompts import SILENCE_TOKENS
 from .sampling import SamplingConfig, sample
+
+TEXT_FREE, TEXT_FORCE, TEXT_SPEAK = 0, 1, 2
 
 
 @dataclass
@@ -83,7 +91,7 @@ class DuplexGenerator:
         self._user = self._silence.clone()
         self._text = torch.zeros(batch_size, 1, **long)
         self._agent = torch.zeros(batch_size, G - 1, **long)
-        self._force_text = torch.zeros(batch_size, 1, dtype=torch.bool, device=dev)
+        self._text_mode = torch.zeros(batch_size, 1, **long)
         self._force_agent = torch.zeros(batch_size, 1, dtype=torch.bool, device=dev)
         self._out = torch.zeros(batch_size, G, **long)
 
@@ -160,14 +168,19 @@ class DuplexGenerator:
         user_codes: Tensor | None,
         text: Tensor | None = None,
         agent_codes: Tensor | None = None,
+        text_mode: Tensor | None = None,
     ) -> StepOutput | None:
         """Consume user frame `n` (`[B, 8]`, None = silence) and return agent frame `n - max_delay`
         (None while that frame is still part of the prompt). `text` / `agent_codes` optionally
-        force the agent side of frame `n` (teacher forcing, scripted text)."""
+        force the agent side of frame `n` (teacher forcing, scripted text); `text_mode[B]`
+        (`TEXT_FREE` / `TEXT_FORCE` / `TEXT_SPEAK`, default: force every row) applies `text` per row."""
         self._user.copy_(self._silence if user_codes is None else user_codes)
-        self._force_text.fill_(text is not None)
         if text is not None:
             self._text.copy_(text.view(-1, 1))
+        if text_mode is None:
+            self._text_mode.fill_(TEXT_FREE if text is None else TEXT_FORCE)
+        else:
+            self._text_mode.copy_(text_mode.view(-1, 1))
         self._force_agent.fill_(agent_codes is not None)
         if agent_codes is not None:
             self._agent.copy_(agent_codes)
@@ -182,6 +195,12 @@ class DuplexGenerator:
         out = self._out.clone()
         return StepOutput(text=out[:, 0], audio=out[:, 1:], frame=frame)
 
+    @property
+    def last_text(self) -> Tensor:
+        """`[B]` text token of the frame the last `step` generated (`StepOutput` emits it together
+        with its audio one step later; read this to react to the text without that delay)."""
+        return self.window[:, 0, self.M]
+
     def _step(self) -> None:
         """One frame, entirely on device with static shapes (this is what the graph captures)."""
         M, G = self.M, self.G
@@ -189,7 +208,7 @@ class DuplexGenerator:
         window[:, self._user_idx] = self._user
         forced.index_fill_(1, self._user_idx, True)
         for idx, value, on in (
-            (self._text_idx, self._text, self._force_text),
+            (self._text_idx, self._text, self._text_mode == TEXT_FORCE),
             (self._agent_idx, self._agent, self._force_agent),
         ):
             window[:, idx] = torch.where(on, value, window[:, idx])
@@ -207,6 +226,8 @@ class DuplexGenerator:
         lm, s, G = self.lm, self.sampling, self.G
         h = lm.temporal_step(in_row[:, None], self.cache)[:, 0]
         tok = sample(lm.text_head(h), s.text_temperature, s.text_top_k)
+        speak = (self._text_mode[:, 0] == TEXT_SPEAK) & (tok != TEXT_PAD) & (tok != TEXT_EPAD)
+        tok = torch.where(speak, self._text[:, 0], tok)
         tok = torch.where(target_forced[:, 0], target[:, 0], tok)
         out = [tok]
         proj = lm.depth.project(h, G - 1)  # all agent steps' input projections in one GEMM

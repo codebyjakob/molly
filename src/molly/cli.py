@@ -1,4 +1,4 @@
-"""`molly` command line: live (voice chat), chat (offline), prepare, train, quantize, export."""
+"""`molly` command line: live (voice chat), chat (offline), prepare, train, eval, speaker, quantize, export."""
 
 from __future__ import annotations
 
@@ -13,22 +13,6 @@ from pathlib import Path
 DEFAULT_ROLE = "You are a wise and friendly teacher. Answer questions or provide advice in a clear and engaging way."
 
 
-def _gpu_memory_gb(device: str) -> float:
-    import torch
-
-    if not device.startswith("cuda") or not torch.cuda.is_available():
-        return float("inf")
-    return torch.cuda.get_device_properties(torch.device(device)).total_memory / 2**30
-
-
-def _quant_for(args) -> object | None:
-    """int4 when asked, or automatically when the dense model would not fit (< 24 GB)."""
-    from .quant import QuantConfig
-
-    want = args.quant == "int4" or (args.quant == "auto" and _gpu_memory_gb(args.device) < 24)
-    return QuantConfig() if want else None
-
-
 # ----------------------------------------------------------------------------------- commands
 def _start_chat(args, max_frames: int | None = None):
     """Load the LM (+ adapter), Mimi and tokenizer, and prefill the voice / role system prompt.
@@ -36,20 +20,14 @@ def _start_chat(args, max_frames: int | None = None):
     import torch
 
     from .chat import DuplexChat
-    from .checkpoint import load_lm, load_lm_int4_cached, load_mimi, load_text_tokenizer, personaplex_voices
-    from .lora import load_lora
+    from .checkpoint import load_inference_lm, load_mimi, load_text_tokenizer, personaplex_voices
     from .sampling import SamplingConfig
 
     if args.seed is not None:
         torch.manual_seed(args.seed)
-    # Inference never needs the user-stream depth steps: an 8-step model is ~0.7B params lighter.
-    source, quant = args.lm_weights or args.repo, _quant_for(args)
-    if quant is not None and not args.no_cache:
-        lm = load_lm_int4_cached(source, args.device, dep_q=8, quant=quant)
-    else:
-        lm = load_lm(source, device=args.device, quant=quant, dep_q=8)
-    if args.adapter:
-        load_lora(lm, args.adapter)
+    # int4 when asked, or automatically when the dense model would not fit (< 24 GB).
+    quant = None if args.quant == "auto" else args.quant == "int4"
+    lm = load_inference_lm(args.lm_weights or args.repo, args.device, quant, args.adapter, not args.no_cache)
     sampling = SamplingConfig.greedy() if args.greedy else SamplingConfig()
     mimi, tokenizer = load_mimi(args.repo, device=args.device), load_text_tokenizer(args.repo)
     graphs = False if args.no_cuda_graph else None
@@ -97,8 +75,44 @@ def prepare(args) -> None:
 def train(args) -> None:
     from .train import TrainConfig, train
 
-    fields = {f.name for f in dataclasses.fields(TrainConfig)}
-    train(TrainConfig(**{k: v for k, v in vars(args).items() if k in fields}))
+    train(_from_dataclass(TrainConfig, args))
+
+
+def _from_dataclass(cls, args):
+    names = {f.name for f in dataclasses.fields(cls)}
+    return cls(**{k: v for k, v in vars(args).items() if k in names})
+
+
+def speaker_download(args) -> None:
+    from .speaker.corpora import download
+
+    download(args.root)
+
+
+def speaker_build(args) -> None:
+    from .speaker.build import BuildConfig, build
+
+    build(_from_dataclass(BuildConfig, args))
+
+
+def speaker_eval(args) -> None:
+    from .speaker.evaluate import SpeakerEvalConfig, evaluate_speaker
+
+    report = evaluate_speaker(_from_dataclass(SpeakerEvalConfig, args))
+    summary = {"majority_class_accuracy": report["majority"]}
+    for variant in ("finetuned", "base", "transcript_only"):
+        if variant in report:
+            keys = ("mean_accuracy", "describe", "consistency", "leakage", "latency_median_s")
+            summary[variant] = {k: report[variant][k] for k in keys if k in report[variant]}
+    print(json.dumps(summary, indent=1))
+    print(f"full report: {Path(args.out) / 'speaker.json'}")
+
+
+def evaluate(args) -> None:
+    from .evaluate import EvalConfig, evaluate
+
+    report = evaluate(_from_dataclass(EvalConfig, args))
+    print(json.dumps({k: v for k, v in report.items() if k != "config"}, indent=1))
 
 
 def quantize(args) -> None:
@@ -143,9 +157,20 @@ def _add_dataclass_args(parser: argparse.ArgumentParser, cls) -> None:
             parser.add_argument(flag, type=convert, required=required, default=None if required else f.default)
 
 
+def load_dotenv(path: str | Path = ".env") -> None:
+    """`KEY=value` lines of `path` into the environment (API keys); set variables win."""
+    path = Path(path)
+    if path.is_file():
+        for line in path.read_text().splitlines():
+            key, sep, value = line.strip().partition("=")
+            if sep and key and not key.startswith("#"):
+                os.environ.setdefault(key.removeprefix("export ").strip(), value.strip().strip("'\""))
+
+
 def main() -> None:
     # Fewer fragmentation OOMs on small GPUs; must be set before CUDA initializes.
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    load_dotenv()
     parser = argparse.ArgumentParser(prog="molly", description="Full-duplex speech LM (Moshi / PersonaPlex).")
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -193,6 +218,26 @@ def main() -> None:
     p = sub.add_parser("train", help="fine-tune (full / LoRA / QLoRA) or train from scratch")
     _add_dataclass_args(p, TrainConfig)
     p.set_defaults(fn=train)
+
+    from .evaluate import EvalConfig
+    from .speaker.build import BuildConfig
+    from .speaker.evaluate import SpeakerEvalConfig
+
+    p = sub.add_parser("eval", help="general capabilities: loss / KL drift, spoken QA, turn-taking, speech, roles")
+    _add_dataclass_args(p, EvalConfig)
+    p.set_defaults(fn=evaluate)
+
+    p = sub.add_parser("speaker", help="speaker-aware fine-tuning data and evaluation (TEARS)")
+    speaker = p.add_subparsers(dest="speaker_command", required=True)
+    q = speaker.add_parser("download", help="fetch the EARS, TIMIT and VoxCeleb2 audio TEARS labels")
+    q.add_argument("--root", required=True)
+    q.set_defaults(fn=speaker_download)
+    q = speaker.add_parser("build", help="profiles, questions, TTS, simulated dialogues -> token datasets")
+    _add_dataclass_args(q, BuildConfig)
+    q.set_defaults(fn=speaker_build)
+    q = speaker.add_parser("eval", help="speaker-awareness metrics on held-out speakers")
+    _add_dataclass_args(q, SpeakerEvalConfig)
+    q.set_defaults(fn=speaker_eval)
 
     p = sub.add_parser("quantize", help="save an int4 copy of an LM checkpoint (fast to load)")
     p.add_argument("--source", default="nvidia/personaplex-7b-v1")

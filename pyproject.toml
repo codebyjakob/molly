@@ -16,6 +16,17 @@ dependencies = [
 
 [project.optional-dependencies]
 audio = ["pyloudnorm>=0.1.1", "sounddevice>=0.5.0", "soundfile>=0.13.1", "soxr>=1.0.0"]
+# Speaker-aware fine-tuning data + evaluation (the voice-cloning TTS runs in its own uv environment).
+speaker = [
+  "molly[audio]",
+  "librosa>=1.0.0",
+  "onnxruntime>=1.31.0",
+  "openai>=3.37.0",
+  "praat-parselmouth>=0.4.7",
+  "pyarrow>=26.0.0",
+  "torchmetrics>=1.9.0",
+  "transformers>=5.20.0",
+]
 
 [project.scripts]
 molly = "molly:main"
@@ -42,4 +53,6 @@ extend-immutable-calls = [
   "molly.mimi.SEANetConfig",
   "molly.quant.QuantConfig",
   "molly.sampling.SamplingConfig",
+  "molly.simulate.Timing",
+  "molly.speaker.plan.MixConfig",
 ]

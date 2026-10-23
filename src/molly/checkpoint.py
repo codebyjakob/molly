@@ -316,6 +316,29 @@ def load_lm_int4_cached(
     return lm
 
 
+def load_inference_lm(
+    path_or_repo: str | Path = PERSONAPLEX_REPO,
+    device: str | torch.device = "cuda",
+    quant: bool | None = None,
+    adapter: str | Path | None = None,
+    cache: bool = True,
+) -> DuplexLM:
+    """The LM as inference runs it: the 8 agent depth steps only, int4 weights (cached on disk)
+    when `quant` or, by default, when the GPU has less than 24 GB, plus an optional LoRA adapter."""
+    device = torch.device(device)
+    if quant is None:
+        quant = device.type == "cuda" and torch.cuda.get_device_properties(device).total_memory < 24 * 2**30
+    if quant and cache:
+        lm = load_lm_int4_cached(path_or_repo, device, dep_q=8)
+    else:
+        lm = load_lm(path_or_repo, device=device, quant=QuantConfig() if quant else None, dep_q=8)
+    if adapter:
+        from .lora import load_lora
+
+        load_lora(lm, adapter)
+    return lm
+
+
 class _LazyFile(Mapping):
     """Read-on-access mapping view of an open safetensors file."""
 
@@ -418,3 +441,49 @@ def load_voice_embeddings(path: str | Path, cfg: LMConfig | None = None) -> tupl
     # slot (n + 1) % r as target, where only the delayed streams were already written.
     forced = torch.tensor(cfg.delays) > 0
     return emb, ring[:, n % r].clone(), ring[:, (n + 1) % r].clone(), forced
+
+
+@torch.no_grad()
+def preset_voice_codes(lm: DuplexLM, path: str | Path, max_restarts: int = 500, seed: int = 0) -> Tensor:
+    """Aligned agent Mimi codes `[8, V]` of a PersonaPlex `voices/*.pt` preset, recovered from its
+    embeddings, so the preset can prefix training data (`build_system_prompt` takes codes).
+
+    Each step's embedding is a sum of one row per embedding table: coordinate ascent over the
+    tables finds the tokens, and frames stuck in a local optimum restart from a random point
+    until every residual is at bf16 rounding level. The last frames come from the token ring.
+    """
+    emb, input_row, target_row, _ = load_voice_embeddings(path, lm.cfg)
+    tables = lm.embed.weight.float().split(list(lm.embed.cards))
+    norms = [(t * t).sum(-1) for t in tables]
+    x = emb.to(lm.device).float()
+    N, K = x.shape[0], len(tables)
+    gen = torch.Generator(lm.device).manual_seed(seed)
+
+    def ascend(tok: Tensor) -> tuple[Tensor, Tensor]:
+        res = x - sum(t[tok[:, s]] for s, t in enumerate(tables))
+        for _ in range(4):
+            for s, t in enumerate(tables):
+                res += t[tok[:, s]]
+                tok[:, s] = (2 * res @ t.T - norms[s]).argmax(-1)
+                res -= t[tok[:, s]]
+        return tok, res.norm(dim=-1) / x.norm(dim=-1)
+
+    best, err = ascend(torch.zeros(N, K, dtype=torch.long, device=lm.device))
+    for _ in range(max_restarts):
+        stuck = err > 0.02
+        if not stuck.any():
+            break
+        tok = best.clone()
+        kick = stuck[:, None] & (torch.rand(N, K, device=lm.device, generator=gen) < 0.3)
+        tok[kick] = torch.randint(0, lm.cfg.card, (int(kick.sum()),), device=lm.device, generator=gen)
+        tok, e = ascend(tok)
+        better = e < err
+        best[better], err[better] = tok[better], e[better]
+    if (err > 0.02).any():
+        raise RuntimeError(f"{path}: could not invert {int((err > 0.02).sum())} of {N} prompt steps")
+    # Step t reads stream s of frame t - 1 - d_s; the ring holds the input and target rows of step N.
+    rows = torch.cat((best.cpu(), input_row[None], target_row[None]))  # steps 0 .. N + 1
+    delays = torch.tensor(lm.cfg.delays)
+    agent = list(lm.cfg.agent_streams)
+    frames = torch.arange(N)[:, None] + 1 + delays[agent][None, :]  # [V = N, 8]
+    return rows[frames, torch.tensor(agent)[None, :]].T.contiguous()

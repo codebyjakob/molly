@@ -107,6 +107,7 @@ class TokenDataset:
         meta = json.loads((path / "index.json").read_text())
         self.num_streams = meta["num_streams"]
         self.examples = np.asarray(meta["examples"], dtype=np.int64).reshape(-1, 3)
+        self.meta = meta.get("meta", [])  # per-example metadata, if the writer stored any
         self.tokens = np.memmap(path / "tokens.bin", dtype=np.int16, mode="r").reshape(-1, self.num_streams)
 
     def __len__(self) -> int:
@@ -134,23 +135,67 @@ class TokenDataset:
         return torch.from_numpy(rows.T.astype(np.int64)), torch.from_numpy(mask)
 
     def sample(self, batch_size: int, length: int, rng: np.random.Generator) -> tuple[Tensor, Tensor]:
-        """A random batch `(codes[B, K, length], loss_mask[B, length])`, padded with `ZERO_TOKEN`."""
+        """A random batch `(codes[B, K, T], loss_mask[B, T])` of examples cropped to `length`
+        frames, padded with `ZERO_TOKEN` to the longest one (`T <= length`): no compute is spent
+        on padding beyond what the batch needs."""
         idx = rng.integers(0, len(self), batch_size)
-        return collate([self.crop(int(i), length, rng) for i in idx], length)
+        return collate([self.crop(int(i), length, rng) for i in idx])
+
+
+class TokenMixture:
+    """Several `TokenDataset`s drawn with fixed probabilities, from a spec such as
+    `"data/voice:0.5,data/normal:0.25,data/replay:0.25"` (a missing weight means: in proportion to
+    the dataset's frames, as if the datasets were concatenated)."""
+
+    def __init__(self, spec: str) -> None:
+        parts = [p.rsplit(":", 1) if ":" in p else (p, None) for p in spec.split(",")]
+        self.datasets = [TokenDataset(path) for path, _ in parts]
+        weights = np.array([float(w) if w else d.num_frames for (_, w), d in zip(parts, self.datasets, strict=True)])
+        self.weights = weights / weights.sum()
+        self.num_streams = self.datasets[0].num_streams
+
+    def __len__(self) -> int:
+        return sum(len(d) for d in self.datasets)
+
+    @property
+    def num_frames(self) -> int:
+        return sum(d.num_frames for d in self.datasets)
+
+    def sample(self, batch_size: int, length: int, rng: np.random.Generator) -> tuple[Tensor, Tensor]:
+        which = rng.choice(len(self.datasets), batch_size, p=self.weights)
+        datasets = [self.datasets[w] for w in which]
+        return collate([d.crop(int(rng.integers(0, len(d))), length, rng) for d in datasets])
+
+
+def open_tokens(spec: str | Path) -> TokenDataset | TokenMixture:
+    """A `TokenDataset` directory, or a `TokenMixture` spec (comma-separated `path[:weight]`)."""
+    spec = str(spec)
+    return TokenMixture(spec) if "," in spec or ":" in spec else TokenDataset(spec)
 
 
 class TokenDatasetWriter:
-    """Append examples to a `TokenDataset` directory (`with TokenDatasetWriter(path) as w: ...`)."""
+    """Append examples to a `TokenDataset` directory (`with TokenDatasetWriter(path) as w: ...`).
 
-    def __init__(self, path: str | Path, num_streams: int = 17) -> None:
+    `resume=True` appends to an existing dataset; `flush()` makes everything added so far durable
+    (an interrupted writer then resumes from there). Optional per-example `meta` (e.g. an id) is
+    kept in the index as `meta`."""
+
+    def __init__(self, path: str | Path, num_streams: int = 17, resume: bool = False) -> None:
         self.path = Path(path)
         self.path.mkdir(parents=True, exist_ok=True)
         self.num_streams = num_streams
         self.examples: list[list[int]] = []
-        self.offset = 0
-        self._file = open(self.path / "tokens.bin", "wb")  # noqa: SIM115
+        self.meta: list = []
+        index = self.path / "index.json"
+        if resume and index.exists():
+            saved = json.loads(index.read_text())
+            self.examples, self.meta = saved["examples"], saved.get("meta", [])
+        self.offset = sum(n for _, n, _ in self.examples)
+        self._file = open(self.path / "tokens.bin", "r+b" if self.examples else "wb")  # noqa: SIM115
+        self._file.truncate(self.offset * num_streams * 2)  # drop rows written after the last flush
+        self._file.seek(0, 2)
 
-    def add(self, codes: Tensor, prompt_frames: int = 0) -> None:
+    def add(self, codes: Tensor, prompt_frames: int = 0, meta=None) -> None:
         if codes.shape[0] != self.num_streams:
             raise ValueError(f"expected {self.num_streams} streams, got {codes.shape[0]}")
         if codes.min() < -1 or codes.max() > np.iinfo(np.int16).max:
@@ -158,12 +203,22 @@ class TokenDatasetWriter:
         rows = codes.T.to(torch.int16).contiguous().numpy()
         self._file.write(rows.tobytes())
         self.examples.append([self.offset, rows.shape[0], prompt_frames])
+        if meta is not None:
+            self.meta.append(meta)
         self.offset += rows.shape[0]
 
-    def close(self) -> None:
-        self._file.close()
+    def flush(self) -> None:
+        self._file.flush()
         index = {"num_streams": self.num_streams, "examples": self.examples}
-        (self.path / "index.json").write_text(json.dumps(index))
+        if self.meta:
+            index["meta"] = self.meta
+        tmp = self.path / "index.json.tmp"
+        tmp.write_text(json.dumps(index))
+        tmp.rename(self.path / "index.json")
+
+    def close(self) -> None:
+        self.flush()
+        self._file.close()
 
     def __enter__(self) -> TokenDatasetWriter:
         return self

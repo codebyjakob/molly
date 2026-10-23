@@ -30,15 +30,30 @@ from .prompts import build_system_prompt, encode_voice, spacer_segment, text_seg
 from .sampling import SamplingConfig
 
 
-def fit_capacity(lm: DuplexLM, batch_size: int = 1, reserve_gb: float = 0.75) -> int:
-    """Longest KV cache (in frames, at most the model context) that fits in free GPU memory."""
-    cfg = lm.cfg.temporal
-    if lm.device.type != "cuda":
-        return cfg.context
+def _free_gpu_bytes(lm: DuplexLM, reserve_gb: float) -> float:
     free, _ = torch.cuda.mem_get_info(lm.device)
     free += torch.cuda.memory_reserved(lm.device) - torch.cuda.memory_allocated(lm.device)  # cached, unused
-    per_frame = 2 * cfg.num_layers * batch_size * cfg.dim * lm.dtype.itemsize
-    return max(64, min(cfg.context, int((free - reserve_gb * 2**30) // per_frame)))
+    return free - reserve_gb * 2**30
+
+
+def _kv_bytes_per_frame(lm: DuplexLM) -> int:
+    cfg = lm.cfg.temporal
+    return 2 * cfg.num_layers * cfg.dim * lm.dtype.itemsize
+
+
+def fit_capacity(lm: DuplexLM, batch_size: int = 1, reserve_gb: float = 0.75) -> int:
+    """Longest KV cache (in frames, at most the model context) that fits in free GPU memory."""
+    context = lm.cfg.temporal.context
+    if lm.device.type != "cuda":
+        return context
+    return max(64, min(context, int(_free_gpu_bytes(lm, reserve_gb) // (batch_size * _kv_bytes_per_frame(lm)))))
+
+
+def fit_batch(lm: DuplexLM, capacity: int, reserve_gb: float = 1.25, limit: int = 32) -> int:
+    """Largest batch (at most `limit`) whose KV caches of `capacity` frames fit in free GPU memory."""
+    if lm.device.type != "cuda":
+        return limit
+    return max(1, min(limit, int(_free_gpu_bytes(lm, reserve_gb) // (capacity * _kv_bytes_per_frame(lm)))))
 
 
 class DuplexChat:

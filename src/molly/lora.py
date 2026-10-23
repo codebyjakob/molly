@@ -13,6 +13,8 @@ from __future__ import annotations
 import json
 import math
 import re
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -80,6 +82,21 @@ class LoRA(nn.Module):
 
 def lora_layers(model: nn.Module) -> dict[str, Linear]:
     return {n: m for n, m in model.named_modules() if isinstance(m, Linear) and m.lora is not None}
+
+
+@contextmanager
+def lora_disabled(model: nn.Module) -> Iterator[nn.Module]:
+    """The base model inside the block (adapters detached, no copy). CUDA graphs captured
+    before or inside the block keep what they captured: build generators where they are used."""
+    layers = lora_layers(model)
+    adapters = {name: layer.lora for name, layer in layers.items()}
+    for layer in layers.values():
+        layer.lora = None
+    try:
+        yield model
+    finally:
+        for name, layer in layers.items():
+            layer.lora = adapters[name]
 
 
 def add_lora_(model: nn.Module, cfg: LoRAConfig = LoRAConfig(), freeze: bool = True) -> nn.Module:

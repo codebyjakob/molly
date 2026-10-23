@@ -26,7 +26,7 @@ import torch
 
 from .checkpoint import PERSONAPLEX_REPO, load_lm, save_lm
 from .config import PRESETS, personaplex_7b
-from .data import TokenDataset
+from .data import open_tokens
 from .lm import DuplexLM
 from .lora import LoRAConfig, add_lora_, load_lora, save_lora
 from .loss import LossWeights, duplex_loss
@@ -35,7 +35,7 @@ from .quant import QuantConfig
 
 @dataclass
 class TrainConfig:
-    data: str  # directory written by `molly prepare`
+    data: str  # directory written by `molly prepare`, or a mixture `dir:weight,dir:weight,...`
     out: str  # run directory (resumes if it already holds a run)
     init: str | None = PERSONAPLEX_REPO  # checkpoint (HF repo, file or dir); None = random init
     model: str | None = None  # config preset; default: the checkpoint's own (PersonaPlex-7B)
@@ -44,7 +44,7 @@ class TrainConfig:
     lora_rank: int = 0  # 0 = train all weights
     lora_alpha: float = 32.0
     lora_dropout: float = 0.0
-    seq_len: int = 2048  # frames per example (12.5 per second)
+    seq_len: int = 2048  # longest example in frames (12.5 per second); batches pad to their longest
     batch_size: int = 1
     grad_accum: int = 32
     steps: int = 1000
@@ -208,7 +208,7 @@ def train(cfg: TrainConfig) -> DuplexLM:
         start = state["step"]
         print(f"resuming from step {start}")
 
-    data = TokenDataset(cfg.data)
+    data = open_tokens(cfg.data)
     weights = cfg.loss_weights()
     depth_steps = model.cfg.codebooks_per_speaker if weights.user == 0 else None
     trainable = [p for p in model.parameters() if p.requires_grad]

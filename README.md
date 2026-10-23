@@ -48,6 +48,59 @@ Measured on an RTX 3070 with ~6 GB free (the desktop uses the rest):
 | QLoRA, all 16 depth steps, 512 frames | 341 frames/s, 5.6 GiB peak |
 | QLoRA, agent steps only (`--user-weight 0`), 1024 frames | 508 frames/s, 5.5 GiB peak |
 
+## Speaker-aware fine-tuning
+
+Teach the model to answer questions about the user's own voice ("How old do I sound?", "Describe
+my voice") from TEARS (`cmu-mlsp/TEARS`: EARS, TIMIT and VoxCeleb2 speakers with gender, age,
+accent, ethnicity, height, weight, education and nationality labels), without losing anything else.
+
+```bash
+uv sync --extra speaker
+molly speaker download --root ~/datasets/tears                       # ~75 GB of corpus archives
+echo NVIDIA_API_KEY=... > .env   # or OPENAI_API_KEY (+ OPENAI_BASE_URL); MOLLY_LLM_MODEL overrides the model
+molly speaker build --root ~/datasets/tears --out data/speaker        # resumable; --max-speakers 3 for a pilot
+molly train --data data/speaker/tokens/train/voice:0.5,data/speaker/tokens/train/normal:0.25,data/speaker/tokens/train/replay:0.25 \
+    --out runs/speaker --quant --lora-rank 16 --seq-len 1024 --user-weight 0
+molly speaker eval --data data/speaker --root ~/datasets/tears --adapter runs/speaker/adapter.safetensors --out runs/speaker/eval
+molly eval --adapter runs/speaker/adapter.safetensors --data data/speaker/tokens/dev/replay --out runs/speaker/eval
+```
+
+How the data is made (`molly.speaker`):
+
+- **Profiles**: every TEARS clip is cut from its corpus at 16 kHz (one bandwidth for all corpora,
+  so the model cannot tell them apart by it). Labels are normalized, and pitch (F0 tertile
+  within gender, Praat) and speaking rate (syllables per second) are measured. TEARS' own test
+  split repeats its train clips, so the split is redone by speaker: TIMIT's test speakers, plus
+  20 EARS and 18 VoxCeleb2 speakers stratified by gender and age.
+- **User channel**: the TEARS clip, then the question in the *same* voice: VoxCPM2 "ultimate
+  cloning" continues the clip from its transcript, keeping timbre and accent. It runs in its own
+  `uv` environment (`tts_worker.py`). The level is random (it sets the `loudness` label), with
+  CoLMbo-style background noise and reverberation on 30% each.
+- **Agent channel**: PersonaPlex itself plays every conversation (`molly.simulate`). For a voice
+  question it narrates the template answer (the facts are exact and parseable) in its own voice
+  and at its own pace: within a word its tokens are forced, and between words the model decides
+  when to go on. Ordinary questions (25%) and general multi-turn conversations (25%) are answered
+  freely by the base model, i.e. self-distillation. The token grid is recorded as generated: no
+  ASR alignment, no audio re-encoding. The agent's voices are the PersonaPlex presets, inverted
+  to their exact Mimi codes (`preset_voice_codes`).
+- **Held out for test**: the speakers, 20% of the question paraphrases, four agent voices and
+  two role prompts.
+
+On the RTX 3070, the TTS takes ~3 s per utterance (`--tts-workers` shards it across processes
+and GPUs). Rendering plays 2 conversations at a time (the batch fits itself to free memory), at
+~8 s per conversation. QLoRA on the mixture runs at 554 frames/s with a 5.7 GiB peak. A full
+12k-conversation build therefore takes about 40 h here, and a few hours on a datacenter GPU.
+TIMIT is LDC93S1: `download` fetches an unofficial copy, so its use needs an LDC license.
+
+`molly speaker eval` plays held-out conversations with the fine-tuned and the base model under
+these conditions: clean, multi-turn, noise, reverb, pitch / tempo probes, TIMIT SA1/SA2 and
+ordinary questions. An LLM parses each answer, which is then scored with per-attribute accuracy,
+macro-F1 and off-by-one, against majority-class and transcript-only baselines. It also reports
+claims and BERTScore on descriptions, consistency across clips, whether the probes move the right
+attribute, unprompted voice comments, fairness by group, and latency. `molly eval` covers what
+must not break: CE and KL drift from the base, spoken QA, turn-taking, WER, HER, DNSMOS, speaker
+similarity, role following, and Full-Duplex-Bench outputs.
+
 ## Python
 
 ```python
@@ -79,6 +132,9 @@ Training pieces compose the same way: `out = lm(codes, loss_mask)` then
 | `data.py`, `prompts.py` | text alignment, system prompts, memory-mapped token datasets |
 | `chat.py`, `live.py` | PCM-in / PCM-out conversation; live microphone / headphone loop |
 | `train.py`, `cli.py` | training loop, `molly` command |
+| `simulate.py` | batched simulated conversations: free or script-following agent turns |
+| `evaluate.py`, `asr.py`, `llm.py`, `tts.py` | general evaluation; Whisper, OpenAI-compatible LLM, VoxCPM2 TTS |
+| `speaker/` | TEARS corpora, profiles, questions, plans, user channel, rendering, build, evaluation |
 
 What makes it fast:
 
