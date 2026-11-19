@@ -7,9 +7,9 @@ on-disk cache, a thread pool and an optional spending cap.
     llm.map(prompts)                               # many requests in parallel
 
 The endpoint follows the first API key set in the environment (`ENDPOINTS`), or the one named by
-`MOLLY_LLM_ENDPOINT` (e.g. `GEMINI_API_KEY`, which is never picked implicitly;
-`GOOGLE_CLOUD_PROJECT` for Vertex AI, which authenticates with gcloud's application-default
-credentials and defaults to gcloud's project); numbered keys of the same endpoint
+`MOLLY_LLM_ENDPOINT`. The paid ones are never picked implicitly: `AWS_BEARER_TOKEN_BEDROCK`,
+`GEMINI_API_KEY`, and `GOOGLE_CLOUD_PROJECT` for Vertex AI, which authenticates with gcloud's
+application-default credentials and defaults to gcloud's project. Numbered keys of the same endpoint
 (`NVIDIA_API_KEY_1`, `NVIDIA_API_KEY_2`, ...) share the requests, each as fast as it is served.
 `OPENAI_BASE_URL` (e.g. a local vLLM) and `MOLLY_LLM_MODEL` override the URL and model. A Bedrock
 API key (`AWS_BEARER_TOKEN_BEDROCK`) calls Claude through the Messages API in `AWS_REGION` (default
@@ -48,7 +48,8 @@ MODEL_FIELDS = {  # extra chat-completions fields per model: the least thinking 
     "google/gemini-3.5-flash-lite": {"reasoning_effort": "minimal"},
     "deepseek-ai/deepseek-v4.1-flash-maas": {"extra_body": {"chat_template_kwargs": {"thinking": False}}},
 }
-EXPLICIT = {"GEMINI_API_KEY", "GOOGLE_CLOUD_PROJECT"}  # paid, no free fallback: only through $MOLLY_LLM_ENDPOINT
+# Paid, no free fallback: only through $MOLLY_LLM_ENDPOINT (a key left in `.env` must not start a bill).
+EXPLICIT = {"AWS_BEARER_TOKEN_BEDROCK", "GEMINI_API_KEY", "GOOGLE_CLOUD_PROJECT"}
 GOOGLE_CLOUD = {"GOOGLE_CLOUD_PROJECT"}  # the variable names a project; requests carry a gcloud access token
 MESSAGES_API = {"AWS_BEARER_TOKEN_BEDROCK"}  # Claude's Messages API; the others speak chat completions
 PRICES = {  # USD per 1M input / output tokens (output includes thinking)

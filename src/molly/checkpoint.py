@@ -444,14 +444,31 @@ def load_voice_embeddings(path: str | Path, cfg: LMConfig | None = None) -> tupl
 
 
 @torch.no_grad()
-def preset_voice_codes(lm: DuplexLM, path: str | Path, max_restarts: int = 500, seed: int = 0) -> Tensor:
+def preset_voice_codes(
+    lm: DuplexLM, path: str | Path, max_restarts: int = 500, seed: int = 0, cache: bool = True
+) -> Tensor:
     """Aligned agent Mimi codes `[8, V]` of a PersonaPlex `voices/*.pt` preset, recovered from its
     embeddings, so the preset can prefix training data (`build_system_prompt` takes codes).
 
     Each step's embedding is a sum of one row per embedding table: coordinate ascent over the
     tables finds the tokens, and frames stuck in a local optimum restart from a random point
     until every residual is at bf16 rounding level. The last frames come from the token ring.
+    The codes are kept in `$MOLLY_CACHE` (`cache`): recovering them takes a float32 copy of the
+    embedding tables, 1 GB that a small GPU may not have to spare next to the model.
     """
+    stat = Path(path).resolve().stat()
+    key = hashlib.sha1(f"{Path(path).resolve()}|{stat.st_size}|{stat.st_mtime_ns}|{seed}".encode()).hexdigest()[:16]
+    kept = Path(os.environ.get("MOLLY_CACHE", "~/.cache/molly")).expanduser() / "voices" / f"{key}.pt"
+    if cache and kept.exists():
+        return torch.load(kept, weights_only=True)
+    codes = _invert_voice(lm, path, max_restarts, seed)
+    if cache:
+        kept.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(codes, kept)
+    return codes
+
+
+def _invert_voice(lm: DuplexLM, path: str | Path, max_restarts: int, seed: int) -> Tensor:
     emb, input_row, target_row, _ = load_voice_embeddings(path, lm.cfg)
     tables = lm.embed.weight.float().split(list(lm.embed.cards))
     norms = [(t * t).sum(-1) for t in tables]

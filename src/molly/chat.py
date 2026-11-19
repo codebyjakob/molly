@@ -10,6 +10,10 @@ or offline: `agent_wav, text = chat.respond(user_wav)`.
 
 Per frame this is three CUDA-graph replays (Mimi encode, LM step, Mimi decode) and one host
 sync to read the tokens.
+
+With a `listener` (`molly.ear`), the model is told what the user's voice is like as soon as the
+listener can say: it hears every frame and writes notes (`molly.notes`); `chat.note` is the
+latest. `start(note=...)` gives a note from the first frame on, e.g. for a user heard before.
 """
 
 from __future__ import annotations
@@ -26,6 +30,7 @@ from .config import FRAME_SIZE, TEXT_PAD
 from .generate import DuplexGenerator
 from .lm import DuplexLM
 from .mimi import Mimi
+from .notes import NOTE_FRAMES
 from .prompts import build_system_prompt, encode_voice, spacer_segment, text_segment, wrap_system_tags
 from .sampling import SamplingConfig
 
@@ -66,24 +71,44 @@ class DuplexChat:
         batch_size: int = 1,
         capacity: int | None = None,
         cuda_graph: bool | None = None,
+        listener=None,
+        notes: bool | None = None,
     ) -> None:
-        """`capacity`: KV-cache frames (default: as much of the context as fits in GPU memory)."""
+        """`capacity`: KV-cache frames (default: as much of the context as fits in GPU memory).
+        `listener`: writes the model notes about the user (`molly.ear.Listener`). `notes`: set a
+        note slot aside (default: if the model was trained with one, or there is a listener)."""
         self.lm, self.mimi, self.tokenizer = lm, mimi, tokenizer
-        self.batch_size, self.cuda_graph = batch_size, cuda_graph
+        self.batch_size, self.cuda_graph, self.listener = batch_size, cuda_graph, listener
         capacity = capacity or fit_capacity(lm, batch_size)
-        self.generator = DuplexGenerator(lm, batch_size, sampling, capacity, cuda_graph)
+        frames = getattr(lm, "note_frames", 0)
+        if notes is False:
+            frames = 0
+        elif not frames and (notes or listener is not None):
+            frames = NOTE_FRAMES
+        self.generator = DuplexGenerator(lm, batch_size, sampling, capacity, cuda_graph, frames)
         self.device = self.generator.device
+        self.note: list[str | None] = [None] * batch_size
 
     # -------------------------------------------------------------------------------- prompt
     @torch.no_grad()
-    def start(self, voice: str | Path | np.ndarray | Tensor | None = None, role: str | None = None) -> None:
+    def start(
+        self,
+        voice: str | Path | np.ndarray | Tensor | None = None,
+        role: str | None = None,
+        note: str | None = None,
+    ) -> None:
         """Reset and prefill the hybrid system prompt.
 
         `voice`: a PersonaPlex preset (`*.pt`), an audio file, a 24 kHz waveform, or `[8, V]` codes.
         `role`: the text prompt (wrapped in `<system>` tags automatically).
+        `note`: what is known of the user before they speak, e.g. "The user's voice: ..." (see
+        `write_note`).
         """
         gen = self.generator
         gen.reset()
+        self.note = [None] * self.batch_size
+        if self.listener is not None:
+            self.listener.reset([None] * self.batch_size)
         self.mimi.stop_streaming()
         text_tokens = self.tokenizer.encode(wrap_system_tags(role)) if role else None
         if isinstance(voice, (str, Path)) and str(voice).endswith(".pt"):
@@ -97,14 +122,30 @@ class DuplexChat:
             if isinstance(voice, np.ndarray):
                 voice = encode_voice(self.mimi, voice)
             gen.prefill(build_system_prompt(voice, text_tokens))
+        if note:  # (its slot follows the prompt)
+            self.write_note(note)
         self.mimi.start_streaming(self.batch_size, self.cuda_graph)
+
+    def write_note(self, text: str | None, row: int | None = None) -> None:
+        """Tell the model `text` about row `row`'s user (default: every row's), from the next
+        frame on, in place of what it was told before; None takes the note away."""
+        tokens = self.tokenizer.encode(wrap_system_tags(text)) if text else None
+        self.generator.write_note(tokens, row)
+        for b in range(self.batch_size) if row is None else (row,):
+            self.note[b] = text
 
     # ------------------------------------------------------------------------------ streaming
     @torch.no_grad()
     def feed(self, pcm: Tensor | np.ndarray) -> tuple[Tensor | None, list[str] | None]:
         """One 80 ms frame of user audio `[B, 1920]` -> (agent audio `[B, 1920]`, text pieces)."""
+        heard = None if self.listener is None else torch.as_tensor(pcm, dtype=torch.float32).cpu().numpy()
         pcm = torch.as_tensor(pcm, dtype=torch.float32).to(self.device, non_blocking=True)
         out = self.generator.step(self.mimi.encode_frame(pcm.view(self.batch_size, 1, FRAME_SIZE)))
+        if heard is not None:  # a note of the frames up to this one: the next step sees it
+            self.listener.hear(heard.reshape(self.batch_size, FRAME_SIZE))
+            for row, tokens in self.listener.notes().items():
+                self.generator.write_note(tokens, row)
+                self.note[row] = self.listener.noted[row]
         if out is None:
             return None, None
         wav = self.mimi.decode_frame(out.audio)[:, 0]

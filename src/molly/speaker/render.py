@@ -2,13 +2,14 @@
 
 Plans sharing a system prompt (agent voice + role) are batched together, longest-first within the
 group so a batch's rows end at about the same time; their user channels are assembled on worker
-threads while the GPU plays the previous batch.
+threads while the GPU plays the previous batch. A `listener` (`molly.ear`) hears every user
+channel and writes the model notes about it; `context(plan)` is what it is told of each plan.
 """
 
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -42,14 +43,18 @@ class Renderer:
         sampling: SamplingConfig = SamplingConfig(),
         timing: Timing = Timing(),
         repo: str = PERSONAPLEX_REPO,
+        listener=None,
+        context: Callable[[dict], object] | None = None,
     ) -> None:
         self.tokenizer, self.root = tokenizer, root
         self.transcripts, self.tts = transcripts, tts
+        self.context = context or (lambda plan: None)
         # Every preset as codes, before the KV cache takes the GPU memory the inversion needs.
         presets = sorted(personaplex_voices(repo).glob("*.pt"))
         self.voices: dict[str, Tensor] = {p.stem: preset_voice_codes(lm, p) for p in presets}
         torch.cuda.empty_cache()
-        self.sim = Simulator(lm, mimi, batch_size, PROMPT_FRAMES + int(max_seconds * FRAME_RATE), sampling, timing)
+        capacity = PROMPT_FRAMES + int(max_seconds * FRAME_RATE)
+        self.sim = Simulator(lm, mimi, batch_size, capacity, sampling, timing, listener=listener)
         self.batch_size = self.sim.batch_size
 
     def prompt(self, voice: str, role: str) -> Tensor:
@@ -76,4 +81,5 @@ class Renderer:
                     pending.append(pool.map(self._conversation, batches[i + 2][2]))
                 torch.manual_seed(seed + i)
                 prompt = self.prompt(voice, role)
-                yield [(p, prompt, s) for p, s in zip(batch, self.sim.run(prompt, conversations), strict=True)]
+                played = self.sim.run(prompt, conversations, [self.context(p) for p in batch])
+                yield [(p, prompt, s) for p, s in zip(batch, played, strict=True)]

@@ -71,12 +71,15 @@ def dialogue_start(loss_mask: Tensor | None, batch_size: int, device=None) -> Te
     return mask.long().argmax(1)
 
 
-def scored_steps(loss_mask: Tensor, offset: Tensor) -> Tensor:
+def scored_steps(frames: Tensor, offset: Tensor, prompt: Tensor | None = None) -> Tensor:
     """`[B, T]` dialogue steps from `offset[B]` frames after the dialogue start on, where the
-    proxy losses apply (the encoder has heard some of the user by then)."""
-    t = torch.arange(loss_mask.shape[-1], device=loss_mask.device)
-    start = dialogue_start(loss_mask, loss_mask.shape[0])
-    return loss_mask.bool() & (t >= (start + offset.to(start.device))[:, None])
+    proxy losses apply (the encoder has heard some of the user by then). `frames[B, T]` is True
+    on the frames to consider: the loss mask, or with `prompt[B]` (the frames before each
+    dialogue; default: up to the first True) simply every real frame, so that frames the LM
+    loss leaves out still count."""
+    t = torch.arange(frames.shape[-1], device=frames.device)
+    start = dialogue_start(frames, frames.shape[0]) if prompt is None else prompt
+    return frames.bool() & (t >= (start + offset.to(start.device))[:, None])
 
 
 class SpeakerEmbedding(nn.Module):

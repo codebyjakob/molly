@@ -8,7 +8,8 @@ On top of an int4-quantized base model this is QLoRA: the 7B LM then trains in ~
     load_lora(model, "adapter.safetensors")    # later, on a freshly loaded base model
 
 A model's speaker embedding (`molly.speaker_embedding`), if any, counts as part of its adapter:
-it is saved and loaded with it, and detached by `lora_disabled`.
+it is saved and loaded with it, and detached by `lora_disabled`. So does the note slot an
+adapter was trained with (`molly.notes`): a model loaded with it sets the slot aside (`note_frames`).
 """
 
 from __future__ import annotations
@@ -89,16 +90,17 @@ def lora_layers(model: nn.Module) -> dict[str, Linear]:
 
 @contextmanager
 def lora_disabled(model: nn.Module) -> Iterator[nn.Module]:
-    """The base model inside the block (adapters and speaker embedding detached, no copy). CUDA
-    graphs captured before or inside the block keep what they captured: build generators where
-    they are used."""
+    """The base model inside the block (adapters, speaker embedding and note slot detached, no
+    copy). CUDA graphs captured before or inside the block keep what they captured: build
+    generators where they are used."""
     layers = lora_layers(model)
     adapters = {name: layer.lora for name, layer in layers.items()}
-    speaker = getattr(model, "speaker", None)
+    speaker, note_frames = getattr(model, "speaker", None), getattr(model, "note_frames", 0)
     for layer in layers.values():
         layer.lora = None
     if speaker is not None:
         model.speaker = None
+    model.note_frames = 0  # the base model has no note slot
     try:
         yield model
     finally:
@@ -106,6 +108,7 @@ def lora_disabled(model: nn.Module) -> Iterator[nn.Module]:
             layer.lora = adapters[name]
         if speaker is not None:
             model.speaker = speaker
+        model.note_frames = note_frames
 
 
 def add_lora_(model: nn.Module, cfg: LoRAConfig = LoRAConfig(), freeze: bool = True) -> nn.Module:
@@ -147,6 +150,8 @@ def save_lora(model: nn.Module, path: str | Path) -> None:
     from safetensors.torch import save_file
 
     meta = {"lora_config": json.dumps(asdict(model.lora_config))}
+    if getattr(model, "note_frames", 0):
+        meta["note_frames"] = str(model.note_frames)
     tensors = lora_state_dict(model)
     if (speaker := getattr(model, "speaker", None)) is not None:
         meta["speaker_config"] = json.dumps(asdict(speaker.cfg))
@@ -162,6 +167,7 @@ def load_lora(model: nn.Module, path: str | Path, freeze: bool = True) -> nn.Mod
         meta = f.metadata()
         tensors = {k: f.get_tensor(k) for k in f.keys()}  # noqa: SIM118
     add_lora_(model, LoRAConfig(**json.loads(meta["lora_config"])), freeze=freeze)
+    model.note_frames = int(meta.get("note_frames", 0))
     speaker = {k.removeprefix("speaker."): tensors.pop(k) for k in list(tensors) if k.startswith("speaker.")}
     if "speaker_config" in meta:
         from .speaker_embedding import SpeakerEmbedding, SpeakerEmbeddingConfig

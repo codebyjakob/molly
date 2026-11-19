@@ -60,7 +60,7 @@ def run_live(
 
     recorder = soundfile.SoundFile(str(record), "w", SAMPLE_RATE, 2) if record else None
     pending_user: deque[np.ndarray] = deque()  # the agent answers frame n one step later
-    silent, line_open = 0, False
+    silent, line_open, note = 0, False, chat.note[0]
     stream = sounddevice.Stream(
         samplerate=SAMPLE_RATE,
         blocksize=FRAME_SIZE,
@@ -81,6 +81,10 @@ def run_live(
                     stats["dropped"] += 1
                 pcm, pieces = chat.feed(frame[None])
                 pending_user.append(frame)
+                if chat.note[0] != note:  # the listener has made up its mind, or changed it
+                    note = chat.note[0]
+                    write(("\n" if line_open else "") + f"[note] {note}\n")
+                    line_open = False
                 if pcm is None:
                     continue
                 agent = pcm[0].cpu().numpy()

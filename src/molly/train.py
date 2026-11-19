@@ -12,6 +12,10 @@ weights (`adapter.safetensors` for LoRA runs, `model.safetensors` otherwise) and
 (optimizer, schedule, RNG), so re-running the same command resumes. LoRA runs also keep every
 checkpoint's adapter (`adapter_000250.safetensors`, ...), to pick the step by validation loss.
 
+Data with notes (`notes.json` next to the tokens, `molly.notes`) trains the model to use them:
+every example gets its note in a slot after its prompt, hidden from the frames before the note
+was written. The adapter remembers the slot (`note_frames`), so inference sets it aside too.
+
 `--speaker-dim 256` adds a speaker embedding (`molly.speaker_embedding`) trained with the adapters,
 under its proxy losses on top of the LM loss; the data needs `molly speaker targets` first.
 """
@@ -35,6 +39,7 @@ from .data import open_tokens
 from .lm import DuplexLM
 from .lora import LoRAConfig, add_lora_, load_lora, save_lora
 from .loss import LossWeights, duplex_loss
+from .notes import NOTE_FRAMES, with_notes
 from .quant import QuantConfig
 from .speaker_embedding import SpeakerEmbedding, SpeakerEmbeddingConfig, scored_steps
 
@@ -64,6 +69,8 @@ class TrainConfig:
     semantic_weight: float = 1.0
     acoustic_weight: float = 0.02
     user_weight: float = 1.0  # 0 skips the user-stream depth steps entirely
+    notes: bool = True  # give the model the examples' notes, if the data has any (`molly.notes`)
+    note_frames: int = NOTE_FRAMES  # the slot set aside for a note
     speaker_dim: int = 0  # > 0: add a speaker embedding this wide (LoRA runs; `molly.speaker_embedding`)
     speaker_layers: int = 4
     speaker_lr: float = 1e-3
@@ -226,6 +233,9 @@ def train(cfg: TrainConfig) -> DuplexLM:
     data = open_tokens(cfg.data)
     model = build_model(cfg, resume, data.speaker_attributes)
     speaker = model.speaker is not None
+    notes = cfg.notes and data.has_notes
+    if notes:
+        model.note_frames = cfg.note_frames  # saved with the adapter: inference sets the slot aside too
     lr = cfg.lr or (1e-4 if cfg.lora_rank else 2e-6)
     offload = cfg.quant if cfg.offload_optimizer is None else cfg.offload_optimizer
     module_lr = {"speaker": cfg.speaker_lr} if speaker else None
@@ -257,16 +267,21 @@ def train(cfg: TrainConfig) -> DuplexLM:
     for step in range(start, cfg.steps):
         metrics = torch.zeros(9 if speaker else 6, device=device)
         for _ in range(cfg.grad_accum):
-            codes, mask, *targets = data.sample(cfg.batch_size, cfg.seq_len, rng, targets=speaker)
+            codes, mask, info = data.sample(cfg.batch_size, cfg.seq_len, rng, targets=True)
+            if speaker and "labels" not in info:
+                raise ValueError("no speaker targets in the data: run `molly speaker targets` first")
             codes = codes.pin_memory().to(device, non_blocking=True) if device.type == "cuda" else codes
-            mask = mask.to(device, non_blocking=True)
+            mask, prompt, attention = mask.to(device, non_blocking=True), info["prompt"].to(device), None
+            if notes:
+                slot = info["notes"], info["written"], model.cfg, cfg.note_frames
+                codes, mask, attention, prompt = with_notes(codes, mask, prompt, *slot)
             with autocast:
-                pred = model(codes, mask, depth_steps)
+                pred = model(codes, mask, depth_steps, attention, prompt)
                 loss = duplex_loss(model, pred, weights)
                 total = loss.loss
                 if speaker:
-                    t = {k: v.to(device, non_blocking=True) for k, v in targets[0].items()}
-                    steps = scored_steps(mask, t["start"])
+                    t = {k: v.to(device, non_blocking=True) for k, v in info.items() if k != "notes"}
+                    steps = scored_steps(codes[:, 0] >= 0, t["start"], prompt)  # every real frame
                     proxy = model.speaker.proxy_loss(pred.speaker, steps, t["labels"], t["xvector"])
                     total = total + cfg.speaker_weight * proxy.loss
             (total / cfg.grad_accum).backward()

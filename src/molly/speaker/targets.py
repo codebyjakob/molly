@@ -1,10 +1,13 @@
-"""Proxy targets of the speaker embedding (`molly speaker targets`, for `molly train --speaker-dim`).
+"""The user's voice profile of every training example (`molly speaker targets`): what the profile
+bridge is given (`molly train --profile`) and the proxy targets of the speaker embedding
+(`--speaker-dim`).
 
 Writes `tokens/<split>/<kind>/speaker.npz` next to every token dataset of a build, one row per
 example:
 
     labels      the user's labels as class ids in `attributes` order (-1 = unknown): the clip's
-                profile, plus the conversation's `loudness`
+                profile, plus the conversation's `loudness`; for a counterfactual plan, the
+                profile its agent was told
     xvector     the speaker's WavLM x-vector (mean over up to `max_clips` of their clips), centered
                 by the mean over the training speakers and scaled to unit length
     start       the dialogue frame from which the embedding is scored: `HEARD` seconds into the
@@ -24,8 +27,8 @@ from pathlib import Path
 import numpy as np
 
 from ..config import FRAME_RATE
-from .channel import loudness_label
 from .corpora import CLIP_RATE, clip_path
+from .plan import load_plans, profile_of
 from .profiles import ATTRIBUTES, load_profiles
 
 HEARD = 3.0  # seconds
@@ -67,11 +70,7 @@ def build_targets(data: str | Path, root: str | Path, device: str = "cuda", max_
     profiles = load_profiles(out)
     clips = {r["clip"]: r for r in profiles}
     split = {r["speaker"]: r["split"] for r in profiles}
-    plans = {}
-    for path in sorted((out / "plans").glob("*.jsonl")):
-        for line in path.read_text().splitlines():
-            plan = json.loads(line)
-            plans[plan["id"]] = plan
+    plans = load_plans(out)
     metas = {p.parent: json.loads(p.read_text())["meta"] for p in sorted((out / "tokens").glob("*/*/index.json"))}
     vocab = vocabulary(profiles)
     cache = out / "xvectors.npz"
@@ -85,7 +84,7 @@ def build_targets(data: str | Path, root: str | Path, device: str = "cuda", max_
         labels, xvector, start = [], [], []
         for m in meta:
             plan = plans[m["id"]]
-            known = {**clips[plan["clip"]]["labels"], "loudness": loudness_label(plan["lufs"])}
+            known = profile_of(plan, clips[plan["clip"]])
             labels.append([values.index(known[a]) if known.get(a) in values else -1 for a, values in vocab.items()])
             v = xvectors[plan["speaker"]] - mean
             xvector.append(v / np.linalg.norm(v))

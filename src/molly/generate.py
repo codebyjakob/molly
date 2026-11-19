@@ -20,10 +20,15 @@ given one. That lets the model narrate a script at its own pace (`molly.simulate
 
 A model with a speaker embedding (`molly.speaker_embedding`) streams it in the same graph: each
 dialogue step feeds the newest complete user frame to its encoder, which keeps its own KV cache.
+
+With `note_frames`, the cache has a slot for a note after the system prompt (`molly.notes`):
+system text that `write_note` can give any batch row at any time, e.g. what a listener has made
+of the user's voice. The frame graph does not change: it sees a note through the cache.
 """
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import torch
@@ -31,6 +36,8 @@ from torch import Tensor
 
 from .config import TEXT_EPAD, TEXT_PAD
 from .lm import DuplexLM
+from .modules.transformer import KVCache
+from .notes import max_tokens, note_inputs
 from .prompts import SILENCE_TOKENS
 from .sampling import SamplingConfig, sample
 
@@ -53,6 +60,7 @@ class DuplexGenerator:
 
     `capacity` is the KV-cache length in frames (default: the model's context, 3000 = 4 min);
     a smaller one saves memory (0.5 MB per frame for the 7B model) for shorter sessions.
+    `note_frames` more are set aside for a note (default: what the model was trained with).
     """
 
     def __init__(
@@ -62,6 +70,7 @@ class DuplexGenerator:
         sampling: SamplingConfig = SamplingConfig(),
         capacity: int | None = None,
         cuda_graph: bool | None = None,
+        note_frames: int | None = None,
     ) -> None:
         self.lm = lm.eval()
         cfg = lm.cfg
@@ -72,8 +81,12 @@ class DuplexGenerator:
         self.G = G = 1 + cfg.codebooks_per_speaker  # generated streams: text + agent audio
         K = cfg.num_streams
         delays = lm.delays
+        self.note_frames = N = getattr(lm, "note_frames", 0) if note_frames is None else note_frames
+        self.capacity = capacity or cfg.temporal.context  # frames of prompt + conversation
         with torch.no_grad():
-            self.cache = lm.init_cache(batch_size, capacity)
+            self.cache = lm.init_cache(batch_size, self.capacity + N)
+            if N:
+                self.cache.keep = torch.ones(batch_size, self.capacity + N, dtype=torch.bool, device=dev)
             self.depth_cache = lm.depth.init_cache(batch_size, G - 1)
             self.speaker_cache = None if lm.speaker is None else lm.speaker.init_cache(batch_size, capacity)
         long = {"dtype": torch.long, "device": dev}
@@ -115,6 +128,9 @@ class DuplexGenerator:
     def reset(self) -> None:
         """Start a new conversation (keeps allocations, so a captured graph stays valid)."""
         self.cache.reset()
+        if self.note_frames:
+            self.cache.keep.fill_(True)
+        self._slot: int | None = None  # where the note slot starts, once the prompt is in
         if self.speaker_cache is not None:
             self.speaker_cache.reset()
         K, M = self.cfg.num_streams, self.M
@@ -136,6 +152,8 @@ class DuplexGenerator:
         P = frames.shape[-1]
         if P == 0:
             return
+        if self._slot is not None:
+            raise ValueError("prefill the prompt before the first step and the first note")
         ext = torch.cat((self.window, self.lm.initial.view(1, K, 1).expand(B, K, P)), dim=2)
         ext_forced = torch.cat((self.forced, self.forced.new_zeros(B, K, P)), dim=2)
         cols = (M + 1 + torch.arange(P, device=self.device))[None, :] + self.lm.delays[:, None]
@@ -171,6 +189,46 @@ class DuplexGenerator:
         self.step_idx += emb.shape[1]
         self.prompt_frames = self.step_idx
 
+    # ---------------------------------------------------------------------------------- notes
+    def _set_slot(self) -> None:
+        """Set the note slot aside, where the cache stands (after the prompt): the dialogue goes
+        on behind it. Its positions hold no keys for any row until a note is written."""
+        N, cache, M = self.note_frames, self.cache, self.M
+        if not N or self._slot is not None:
+            return
+        self._slot = P = int(cache.offset)
+        cache.pos[P : P + N] = torch.arange(P, P + N, device=self.device)
+        cache.keep[:, P : P + N] = False
+        cache.offset.add_(N)
+        # What a note's first row reads, and the delayed streams of the row before it (as they
+        # stand in the token window now): every row shares the prompt.
+        self._note_first, self._note_before = self.window[0, :, M].clone(), self.window[0, :, M + 1].clone()
+
+    @torch.no_grad()
+    def write_note(self, tokens: Sequence[int] | None, row: int | None = None) -> None:
+        """Give batch row `row` (default: every row) the note `tokens` (text token ids, see
+        `molly.notes`), replacing the one it had; None takes it away. The steps from the next
+        one on see it. One batched pass over the note, outside the frame graph."""
+        N, cache = self.note_frames, self.cache
+        if not N:
+            raise ValueError("this generator has no note slot (`note_frames`)")
+        if tokens and len(tokens) > max_tokens(self.cfg, N):
+            raise ValueError(f"a note of {len(tokens)} tokens does not fit the slot of {N} frames (`note_frames`)")
+        self._set_slot()
+        P, rows = self._slot, slice(None) if row is None else slice(row, row + 1)
+        cache.keep[rows, P : P + N] = False
+        if not tokens:
+            return
+        x = note_inputs(self.lm, tokens, self._note_first, self._note_before)
+        used = x.shape[1]
+        x = x.expand(cache.k[:, rows].shape[1], -1, -1)
+        # The note attends to the prompt before it and to itself. A view of the rows' cache
+        # that holds only the prompt's positions computes just that, and stores the keys in place.
+        prompt = torch.where(cache.pos < P, cache.pos, -1)
+        view = KVCache(cache.k[:, rows], cache.v[:, rows], prompt, torch.full_like(cache.offset, P), cache.window)
+        self.lm.transformer.step(x, view)
+        cache.keep[rows, P : P + used] = True
+
     # ------------------------------------------------------------------------------ streaming
     @torch.no_grad()
     def step(
@@ -184,6 +242,7 @@ class DuplexGenerator:
         (None while that frame is still part of the prompt). `text` / `agent_codes` optionally
         force the agent side of frame `n` (teacher forcing, scripted text); `text_mode[B]`
         (`TEXT_FREE` / `TEXT_FORCE` / `TEXT_SPEAK`, default: force every row) applies `text` per row."""
+        self._set_slot()
         self._user.copy_(self._silence if user_codes is None else user_codes)
         if text is not None:
             self._text.copy_(text.view(-1, 1))
@@ -256,6 +315,7 @@ class DuplexGenerator:
     def _capture(self) -> None:
         caches = [c for c in (self.cache, self.speaker_cache) if c is not None]
         state = [self.window, self.forced, *(t for c in caches for t in (c.pos, c.offset))]
+        state += [self.cache.keep] if self.cache.keep is not None else []
         saved = [t.clone() for t in state]
         self._user.copy_(self.lm.initial[self.cfg.user_streams.start :])  # valid for any vocabulary
         side = torch.cuda.Stream()

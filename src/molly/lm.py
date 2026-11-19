@@ -144,12 +144,23 @@ class DuplexLM(nn.Module):
         return self.embed.summed(rows)
 
     # -- training -----------------------------------------------------------------------------
-    def forward(self, codes: Tensor, loss_mask: Tensor | None = None, depth_steps: int | None = None) -> LMOutput:
+    def forward(
+        self,
+        codes: Tensor,
+        loss_mask: Tensor | None = None,
+        depth_steps: int | None = None,
+        attention: Tensor | None = None,
+        prompt: Tensor | None = None,
+    ) -> LMOutput:
         """Teacher-forced pass over aligned `codes[B, K, T]` (K = 1 + n_q, `ZERO_TOKEN` allowed).
 
         `loss_mask` (aligned, `[B, T]` or `[B, K, T]`, True = train on it) removes e.g. the
         system prompt from the loss. `depth_steps` runs only the first depth steps; use 8 to skip
         predicting the user stream (steps are causal, so the agent outputs are unchanged).
+        `attention` (`[B, 1, T, T]` bool, True = step may attend to step) replaces plain causal
+        attention in the temporal transformer, e.g. to hide a note until it is written
+        (`molly.notes`). `prompt[B]` is where each dialogue starts, for a `speaker` embedding
+        (default: the first frame the loss mask trains on).
         """
         cfg = self.cfg
         B, K, T = codes.shape
@@ -162,10 +173,10 @@ class DuplexLM(nn.Module):
         x = self.embed_rows(inputs.transpose(1, 2))
         speaker = None
         if self.speaker is not None:
-            start = dialogue_start(loss_mask, B, codes.device)
+            start = dialogue_start(loss_mask, B, codes.device) if prompt is None else prompt
             speaker = self.speaker(codes[:, cfg.user_streams.start :], start, cfg.max_delay)
             x = x + self.speaker.project(speaker).to(x.dtype)
-        h = self.out_norm(self.transformer(x))
+        h = self.out_norm(self.transformer(x, mask=attention))
         targets = delayed.transpose(1, 2)  # [B, T, K]
         valid = self._valid_targets(codes, loss_mask)  # [B, T, K]
 
@@ -204,7 +215,11 @@ class DuplexLM(nn.Module):
         return self.transformer.init_cache(batch_size, capacity)
 
     def temporal_step(
-        self, rows: Tensor | None, cache: KVCache, embeddings: Tensor | None = None, speaker: Tensor | None = None
+        self,
+        rows: Tensor | None,
+        cache: KVCache,
+        embeddings: Tensor | None = None,
+        speaker: Tensor | None = None,
     ) -> Tensor:
         """Feed `rows[B, T, K]` (or precomputed `embeddings[B, T, D]`), plus the `speaker`
         embedding `[B, T, E]` if any; returns normed `h[B, T, D]`."""

@@ -52,6 +52,8 @@ class KVCache:
 
     `pos[c]` is the absolute position stored in slot `c` (-1 = empty). All layers write the
     same slots, so positions are tracked once per transformer instead of once per layer.
+    `keep[b, c]` optionally hides slot `c` from batch row `b` alone: rows may then hold keys
+    the others do not have yet (a note written to one conversation, `molly.notes`).
     """
 
     k: Tensor  # [L, B, H, C, Dh]
@@ -59,6 +61,7 @@ class KVCache:
     pos: Tensor  # [C] long
     offset: Tensor  # [] long, absolute position of the next token (device side)
     window: int  # attention span; a key at distance >= window is invisible
+    keep: Tensor | None = None  # [B, C] bool
 
     @property
     def capacity(self) -> int:
@@ -151,14 +154,18 @@ class Transformer(nn.Module):
         self.gradient_checkpointing = False
 
     # -- training / offline -------------------------------------------------------------------
-    def forward(self, x: Tensor, start: int = 0) -> Tensor:
-        """Full causal pass over `x[B, T, D]` (positions `start .. start+T-1`), no cache."""
+    def forward(self, x: Tensor, start: int = 0, mask: Tensor | None = None) -> Tensor:
+        """Full causal pass over `x[B, T, D]` (positions `start .. start+T-1`), no cache. `mask`
+        (`[B, 1, T, T]` or `[T, T]` bool, True = attend) replaces the causal mask; it must be
+        causal itself and leave every position a key to attend to."""
         T = x.shape[1]
         pos = torch.arange(start, start + T, device=x.device)
         rope = self._rope(pos)
         ctx = self.cfg.context
         # SDPA's flash kernel only takes `is_causal`; build a band mask only when it matters.
-        mask = None if ctx is None or T <= ctx else _window_mask(pos, pos, ctx)
+        if ctx is not None and T > ctx:
+            window = _window_mask(pos, pos, ctx)
+            mask = window if mask is None else mask & window
         for layer in self.layers:
             if self.gradient_checkpointing and torch.is_grad_enabled():
                 x = checkpoint(layer, x, rope, mask, use_reentrant=False)
@@ -192,13 +199,20 @@ class Transformer(nn.Module):
         if T == 1:
             cache.pos.index_copy_(0, slots, q_pos)
             mask = _window_mask(q_pos, cache.pos, cache.window)
+            if cache.keep is not None:  # a slot the stream itself writes is every row's
+                cache.keep.index_fill_(1, slots, True)
+                mask = mask & cache.keep[:, None, None, :]
         else:
             mask = _window_mask(q_pos, torch.cat((cache.pos, q_pos)), cache.window)
+            if cache.keep is not None:
+                mask = mask & F.pad(cache.keep, (0, T), value=True)[:, None, None, :]
         rope = self._rope(q_pos)
         for i, layer in enumerate(self.layers):
             x = layer.step(x, rope, mask, cache.k[i], cache.v[i], slots)
         if T > 1:
             cache.pos.index_copy_(0, slots, q_pos[-keep:])
+            if cache.keep is not None:
+                cache.keep.index_fill_(1, slots, True)
         cache.offset.add_(T)
         return x
 
