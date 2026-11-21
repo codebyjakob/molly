@@ -19,7 +19,7 @@ from .checkpoint import (
 from .config import LMConfig, TransformerConfig, moshiko_7b, personaplex_7b, tiny
 from .data import TokenDataset, TokenDatasetWriter, align_text, build_example, collate, encode_dialogue
 from .generate import DuplexGenerator, StepOutput
-from .lm import DuplexLM, LMOutput, delay_codes, undelay
+from .lm import DuplexLM, LMOutput, delay_codes
 from .lora import LoRAConfig, add_lora_, load_lora, merge_lora_, save_lora
 from .loss import LossOutput, LossWeights, duplex_loss
 from .mimi import Mimi
@@ -78,6 +78,5 @@ __all__ = [
     "save_lora",
     "tiny",
     "train",
-    "undelay",
     "wrap_system_tags",
 ]

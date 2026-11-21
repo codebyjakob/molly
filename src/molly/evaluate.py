@@ -15,9 +15,6 @@
     her        HER alone, for the replies a finished `speech` run saved (`heard.json`): e.g. play
                on a rented GPU with `--no-llm`, judge later (no model is loaded)
 
-A model trained with notes (`molly.notes`) plays without any here, as for a user nothing is known
-of, unless `--ear` names a listener to write them (`molly.ear`), as in use.
-
 `full_duplex_bench` mirrors the Full-Duplex-Bench data once per model (`<out>/full_duplex_bench/base`,
 `.../finetuned`) and writes `output.wav` next to every `input.wav`, for the benchmark's own scorer
 (pauses, backchannels, turn-taking, interruptions).
@@ -52,12 +49,10 @@ from .llm import LLM
 from .lm import DuplexLM
 from .lora import lora_disabled, lora_layers
 from .loss import duplex_loss
-from .notes import with_notes
-from .prompts import build_system_prompt, wrap_system_tags
+from .prompts import DEFAULT_ROLE, build_system_prompt, wrap_system_tags
 from .simulate import Conversation, Simulated, Simulator, Timing, Turn
 from .tts import TTSJob, synthesize
 
-DEFAULT_ROLE = "You are a wise and friendly teacher. Answer questions or provide advice in a clear and engaging way."
 OPENAUDIOBENCH = "baichuan-inc/OpenAudioBench"
 QA_SETS = ("llama_questions", "web_questions", "trivia_qa")
 TIMING = Timing()  # turn-taking of the simulated user in every conversation played here
@@ -134,33 +129,22 @@ def _kl(head, base: torch.Tensor, tuned: torch.Tensor, chunk: int = 1024) -> tor
 @torch.no_grad()
 def loss_and_drift(lm: DuplexLM, data, batches: int = 64, seq_len: int = 1024, seed: int = 0) -> dict[str, float]:
     """Mean CE over `batches` fixed random crops of `data`, and the KL drift from the base model
-    (when `lm` carries adapters), per frame. A model trained with notes gets the data's notes
-    (`molly.notes`); the base model it is compared with does not."""
+    (when `lm` carries adapters), per frame."""
     rng = np.random.default_rng(seed)
     steps = lm.cfg.codebooks_per_speaker  # agent depth steps only
     sums: dict[str, float] = defaultdict(float)
     drift = bool(lora_layers(lm))
-    frames = getattr(lm, "note_frames", 0) if data.has_notes else 0
     semantic_head = lambda h: lm.depth.heads(h[None])[0]  # depth step 0
     for _ in range(batches):
-        codes, mask, info = data.sample(1, seq_len, rng, targets=True)
-        codes, mask, attention = codes.to(lm.device), mask.to(lm.device), None
-        plain = codes, mask
-        if frames:
-            slot = info["prompt"], info["notes"], info["written"], lm.cfg, frames
-            codes, mask, attention, _ = with_notes(codes, mask, *slot)
+        batch = data.sample(1, seq_len, rng).to(lm.device)
         with torch.autocast(lm.device.type, torch.bfloat16):
-            tuned = lm(codes, mask, steps, attention)
+            tuned = lm(batch.codes, batch.loss_mask, steps, batch.prompt)
             loss = duplex_loss(lm, tuned)
             for name in ("text", "agent_semantic", "agent_acoustic"):
                 sums[name] += getattr(loss, name).item() / batches
             if drift:
                 with lora_disabled(lm):
-                    base = lm(*plain, steps)
-                if frames:  # the slot's steps have no base (step-major [S, B * T] with B = 1)
-                    keep = torch.arange(codes.shape[-1], device=lm.device)
-                    keep = keep[(keep < info["prompt"][0]) | (keep >= info["prompt"][0] + frames)]
-                    tuned.text_hidden, tuned.audio_hidden = tuned.text_hidden[:, keep], tuned.audio_hidden[:, keep]
+                    base = lm(batch.codes, batch.loss_mask, steps)
                 text, sem = base.text_valid.flatten(), base.audio_valid[0]
                 h = base.text_hidden.flatten(0, 1)
                 sums["kl_text"] += _kl(lm.text_head, h[text], tuned.text_hidden.flatten(0, 1)[text]).item()
@@ -341,7 +325,6 @@ def full_duplex_bench(chat: DuplexChat, root: str | Path, out: str | Path, voice
 class EvalConfig:
     out: str  # report directory (`general.json`)
     adapter: str | None = None  # LoRA adapter to evaluate (None: the base model alone)
-    ear: str | None = None  # a listener that notes the user's voice for the fine-tuned model, as in use (`molly.ear`)
     tasks: str = "loss,qa,duplex,speech,roles"
     data: str | None = None  # token data for `loss` (directory or `dir:weight,...` mixture)
     loss_batches: int = 64
@@ -390,17 +373,11 @@ def _run_model(cfg: EvalConfig, tasks: set[str], qa: dict, role_audio: list, mim
     prompt = lambda role: build_system_prompt(voice, tokenizer.encode(wrap_system_tags(role)))
     sims: dict[str, list[Simulated]] = defaultdict(list)
     role_replies: dict[str, list[str]] = {}
-    contexts = {"finetuned": nullcontext, "base": lambda: lora_disabled(lm)}
     for name in ("finetuned", "base") if cfg.adapter else ("base",):
         report[name] = {}
-        with contexts[name]():
-            listener = None
-            if cfg.ear and name == "finetuned" and getattr(lm, "note_frames", 0):
-                from .ear import Ear, Listener
-
-                listener = Listener(Ear.load(cfg.ear, cfg.device), tokenizer)
+        with lora_disabled(lm) if name == "base" else nullcontext():
             capacity = 192 + int((TIMING.max_reply + 15) * FRAME_RATE)
-            sim = Simulator(lm, mimi, cfg.batch_size, capacity, timing=TIMING, listener=listener)
+            sim = Simulator(lm, mimi, cfg.batch_size, capacity, timing=TIMING)
             for qa_name, items in qa.items():
                 done = play(sim, prompt(cfg.role), [load_audio(path) for path, _, _ in items], cfg.seed)
                 replies = [agent_text(tokenizer, s.codes[0]) for s in done]

@@ -34,7 +34,6 @@ from .modules.linear import Linear
 from .quant import Int4Weight, QuantConfig
 
 PERSONAPLEX_REPO = "nvidia/personaplex-7b-v1"
-MOSHIKO_REPO = "kyutai/moshiko-pytorch-bf16"
 LM_FILE = "model.safetensors"
 MIMI_FILE = "tokenizer-e351c8d8-checkpoint125.safetensors"
 TEXT_TOKENIZER_FILE = "tokenizer_spm_32k_3.model"
@@ -287,6 +286,17 @@ def load_lm(
         return _materialize(cfg, tensors, device, dtype, quant)
 
 
+def cache_file(source: Path, name: str, *settings) -> Path:
+    """Where `$MOLLY_CACHE` (default `~/.cache/molly`) keeps what was derived from the file
+    `source` with `settings`; `name` is a pattern for the file name, e.g. `"lm-int4-{}.safetensors"`.
+    The name changes whenever the source file or the settings do."""
+    source = source.resolve()
+    stat = source.stat()
+    key = "|".join(map(str, (source, stat.st_size, stat.st_mtime_ns, *settings)))
+    root = Path(os.environ.get("MOLLY_CACHE", "~/.cache/molly")).expanduser()
+    return root / name.format(hashlib.sha1(key.encode()).hexdigest()[:16])
+
+
 def load_lm_int4_cached(
     path_or_repo: str | Path = PERSONAPLEX_REPO,
     device: str | torch.device = "cuda",
@@ -294,18 +304,16 @@ def load_lm_int4_cached(
     quant: QuantConfig = QuantConfig(),
     filename: str = LM_FILE,
 ) -> DuplexLM:
-    """`load_lm(..., quant=quant)` through an on-disk int4 copy in `$MOLLY_CACHE` (default
-    `~/.cache/molly`): the first call quantizes and saves it (~4.5 GB for the 7B LM), later calls
-    load in a couple of seconds instead of re-reading and re-quantizing 16.7 GB."""
+    """`load_lm(..., quant=quant)` through an int4 copy in `$MOLLY_CACHE`: the first call
+    quantizes and saves it (~4.5 GB for the 7B LM), later calls load in a couple of seconds
+    instead of re-reading and re-quantizing 16.7 GB."""
     from safetensors import safe_open
 
-    src = resolve_file(path_or_repo, filename).resolve()
+    src = resolve_file(path_or_repo, filename)
     with safe_open(str(src), framework="pt") as f:
         if any(k.endswith(".weight.qweight") for k in f.keys()):  # noqa: SIM118 - already int4
             return load_lm(src, device=device, dep_q=dep_q)
-    stat = src.stat()
-    key = hashlib.sha1(f"{src}|{stat.st_size}|{stat.st_mtime_ns}|{quant}|{dep_q}".encode()).hexdigest()[:16]
-    cache = Path(os.environ.get("MOLLY_CACHE", "~/.cache/molly")).expanduser() / f"lm-int4-{key}.safetensors"
+    cache = cache_file(src, "lm-int4-{}.safetensors", quant, dep_q)
     if cache.exists():
         return load_lm(cache, device=device)
     lm = load_lm(src, device=device, quant=quant, dep_q=dep_q)
@@ -456,9 +464,7 @@ def preset_voice_codes(
     The codes are kept in `$MOLLY_CACHE` (`cache`): recovering them takes a float32 copy of the
     embedding tables, 1 GB that a small GPU may not have to spare next to the model.
     """
-    stat = Path(path).resolve().stat()
-    key = hashlib.sha1(f"{Path(path).resolve()}|{stat.st_size}|{stat.st_mtime_ns}|{seed}".encode()).hexdigest()[:16]
-    kept = Path(os.environ.get("MOLLY_CACHE", "~/.cache/molly")).expanduser() / "voices" / f"{key}.pt"
+    kept = cache_file(Path(path), "voices/{}.pt", seed)
     if cache and kept.exists():
         return torch.load(kept, weights_only=True)
     codes = _invert_voice(lm, path, max_restarts, seed)

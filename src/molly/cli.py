@@ -10,8 +10,6 @@ import types
 import typing
 from pathlib import Path
 
-DEFAULT_ROLE = "You are a wise and friendly teacher. Answer questions or provide advice in a clear and engaging way."
-
 
 # ----------------------------------------------------------------------------------- commands
 def _start_chat(args, max_frames: int | None = None):
@@ -32,18 +30,11 @@ def _start_chat(args, max_frames: int | None = None):
     mimi, tokenizer = load_mimi(args.repo, device=args.device), load_text_tokenizer(args.repo)
     graphs = False if args.no_cuda_graph else None
     capacity = min(lm.cfg.temporal.context, max_frames) if max_frames else None
-    listener = None
-    if args.ear:
-        from .ear import Ear, Listener
-
-        listener = Listener(Ear.load(args.ear, args.device), tokenizer)
-    chat = DuplexChat(
-        lm, mimi, tokenizer, sampling, capacity=capacity, cuda_graph=graphs, listener=listener, notes=args.note or None
-    )
+    chat = DuplexChat(lm, mimi, tokenizer, sampling, capacity=capacity, cuda_graph=graphs)
     voice = Path(args.voice)
     if not voice.exists():
         voice = personaplex_voices(args.repo) / args.voice
-    chat.start(voice=voice, role=args.role, note=args.note)
+    chat.start(voice=voice, role=args.role)
     return chat
 
 
@@ -56,9 +47,7 @@ def chat(args) -> None:
     wav, text = chat.respond(user)
     save_audio(args.output, wav)
     if args.output_text:
-        Path(args.output_text).write_text(json.dumps({"text": text, "note": chat.note[0]}, ensure_ascii=False))
-    if chat.note[0]:
-        print(f"[note] {chat.note[0]}")
+        Path(args.output_text).write_text(json.dumps({"text": text}, ensure_ascii=False))
     print(text)
 
 
@@ -110,13 +99,6 @@ def speaker_targets(args) -> None:
     build_targets(args.data, args.root, args.device, args.max_clips)
 
 
-def speaker_ear(args) -> None:
-    from .speaker.ear import EarTrainConfig, train_ear
-
-    report = train_ear(_from_dataclass(EarTrainConfig, args))
-    print(json.dumps({k: v for k, v in report.items() if k != "config"}, indent=1))
-
-
 def speaker_repair(args) -> None:
     from .speaker.repair import repair
 
@@ -131,13 +113,12 @@ def speaker_eval(args) -> None:
         print(f"stopped after {args.stop_after}: rerun without --stop-after to continue")
         return
     summary = {"majority": {"pooled_accuracy": report["majority"]["pooled"]["accuracy"]}}
-    keys = ("replied", "pooled", "faithful", "ear", "open", "tailored", "leakage", "latency_median_s")
-    for variant in ("finetuned", "oracle", "base", "transcript_only"):
+    keys = ("replied", "pooled", "consistency", "leakage", "latency_median_s")
+    for variant in ("finetuned", "base", "transcript_only"):
         if r := report.get(variant):
             summary[variant] = {k: r[k] for k in keys if k in r}
-            for part in ("pooled", "ear"):  # (the per-attribute tables are in the report)
-                if part in summary[variant]:
-                    summary[variant][part] = {k: v for k, v in r[part].items() if k != "per_attribute"}
+            if "pooled" in r:  # (the per-attribute tables are in the report)
+                summary[variant]["pooled"] = {k: v for k, v in r["pooled"].items() if k != "per_attribute"}
     print(json.dumps(summary, indent=1))
     print(f"full report: {Path(args.out) / 'speaker.json'}")
 
@@ -202,6 +183,8 @@ def load_dotenv(path: str | Path = ".env") -> None:
 
 
 def main() -> None:
+    from .prompts import DEFAULT_ROLE
+
     # Fewer fragmentation OOMs on small GPUs; must be set before CUDA initializes.
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     load_dotenv()
@@ -216,8 +199,6 @@ def main() -> None:
         p.add_argument("--repo", default="nvidia/personaplex-7b-v1", help="HF repo or local directory")
         p.add_argument("--lm-weights", help="local LM checkpoint (reference or molly layout)")
         p.add_argument("--adapter", help="LoRA adapter from `molly train`")
-        p.add_argument("--ear", help="listener from `molly speaker ear`: notes the user's voice for the model")
-        p.add_argument("--note", help="what is known of the user beforehand, e.g. \"The user's voice: ...\"")
         p.add_argument("--quant", choices=("auto", "int4", "none"), default="auto")
         p.add_argument("--no-cache", action="store_true", help="do not keep an int4 copy in ~/.cache/molly")
         p.add_argument("--device", default="cuda")
@@ -277,11 +258,6 @@ def main() -> None:
     q.add_argument("--max-clips", type=int, default=20, help="clips per speaker in the x-vector mean")
     q.add_argument("--device", default="cuda")
     q.set_defaults(fn=speaker_targets)
-    from .speaker.ear import EarTrainConfig
-
-    q = speaker.add_parser("ear", help="train the listener that tells a voice profile from the user's audio")
-    _add_dataclass_args(q, EarTrainConfig)
-    q.set_defaults(fn=speaker_ear)
     q = speaker.add_parser("repair", help="fix the token datasets of a build made by an older simulator")
     q.add_argument("--data", required=True, help="the `molly speaker build` directory to repair")
     q.add_argument("--out", required=True, help="the repaired build (shares all but the tokens with --data)")

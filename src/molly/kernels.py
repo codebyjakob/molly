@@ -170,9 +170,9 @@ def _fused_matmul(x: Tensor, qweight: Tensor, scales: Tensor, zeros: Tensor) -> 
     M, K = x.shape[1], 2 * half
     G = group_size(qweight, scales)
     qweight, scales, zeros = qweight.contiguous(), scales.contiguous(), zeros.contiguous()
-    x = x if x.stride(-1) == 1 else x.contiguous()
+    x = x if x.stride(-1) == 1 else x.contiguous()  # (an expanded input keeps its zero step stride)
     y = x.new_empty(S, M, N)
-    stride_xs = 0 if x.shape[0] == 1 else x.stride(0)
+    stride_xs = x.stride(0)
     if M == 1:
         grid = lambda meta: (triton.cdiv(N, meta["BN"]), S)
         _int4_gemv_kernel[grid](x, qweight, scales, zeros, y, N, K, stride_xs, G=G)
@@ -185,17 +185,13 @@ def _fused_matmul(x: Tensor, qweight: Tensor, scales: Tensor, zeros: Tensor) -> 
 
 @torch.library.custom_op("molly::int4_matmul", mutates_args=())
 def int4_matmul(x: Tensor, qweight: Tensor, scales: Tensor, zeros: Tensor) -> Tensor:
-    """`x[S | 1, M, K] @ W[S, N, K]^T -> [S, M, N]`; an `x` with one leading row is shared by
-    every step. `x` must have the dtype of `scales` (bf16 / fp16)."""
-    S, half, N = qweight.shape
-    M = x.shape[1]
-    if _use_triton(x) and M <= FUSED_MAX_M:
+    """`x[S, M, K] @ W[S, N, K]^T -> [S, M, N]`; `x` must have the dtype of `scales` (bf16 /
+    fp16). An input shared by every step can be expanded to `[S, M, K]` (no copy)."""
+    if x.shape[0] != qweight.shape[0]:
+        raise ValueError(f"expected {qweight.shape[0]} input steps, got {x.shape[0]}")
+    if _use_triton(x) and x.shape[1] <= FUSED_MAX_M:
         return _fused_matmul(x, qweight, scales, zeros)
-    wt = int4_dequantize(qweight, scales, zeros)  # [S, K, N]
-    if x.shape[0] == S:
-        return torch.bmm(x, wt)
-    # Shared input: one GEMM against all steps' weights side by side.
-    return (x[0] @ wt.transpose(0, 1).reshape(2 * half, S * N)).view(M, S, N).transpose(0, 1).contiguous()
+    return torch.bmm(x, int4_dequantize(qweight, scales, zeros))
 
 
 @int4_matmul.register_fake
@@ -204,21 +200,14 @@ def _(x: Tensor, qweight: Tensor, scales: Tensor, zeros: Tensor) -> Tensor:
 
 
 def _matmul_setup(ctx, inputs, output) -> None:
-    x, qweight, scales, zeros = inputs
-    ctx.save_for_backward(qweight, scales, zeros)
-    ctx.shared = x.shape[0] == 1 and qweight.shape[0] > 1
+    ctx.save_for_backward(*inputs[1:])
 
 
 def _matmul_backward(ctx, grad: Tensor):
+    """The input gradient only (quantized weights are frozen); the weights are dequantized again."""
     if not ctx.needs_input_grad[0]:
         return None, None, None, None
-    qweight, scales, zeros = ctx.saved_tensors
-    wt = int4_dequantize(qweight, scales, zeros)  # recomputed, never stored: [S, K, N]
-    if ctx.shared:  # sum over steps of grad[s] @ W[s] as a single GEMM
-        S, M, N = grad.shape
-        gx = grad.transpose(0, 1).reshape(M, S * N) @ wt.transpose(0, 1).reshape(-1, S * N).T
-        return gx[None], None, None, None
-    return torch.bmm(grad, wt.mT), None, None, None
+    return torch.bmm(grad, int4_dequantize(*ctx.saved_tensors).mT), None, None, None
 
 
 int4_matmul.register_autograd(_matmul_backward, setup_context=_matmul_setup)

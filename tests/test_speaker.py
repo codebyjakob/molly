@@ -2,10 +2,9 @@
 
     uv run python tests/test_speaker.py
 
-Token datasets with loss masks and notes (`molly.data`), the simulator's per-conversation state
-machine (`molly.simulate._Row`), voice profiles, notes, answers and their parsing
-(`molly.speaker`), the repair of old builds (`molly.speaker.repair`), the ear's chunker
-(`molly.ear.Chunker`) and the note slot (`molly.notes`).
+Token datasets with loss masks (`molly.data`), the simulator's per-conversation state machine
+(`molly.simulate._Row`), template answers and their parsing (`molly.speaker`) and the repair of old
+builds (`molly.speaker.repair`).
 """
 
 import json
@@ -15,24 +14,19 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from molly.config import FRAME_RATE, FRAME_SIZE, TEXT_EPAD, TEXT_PAD, tiny
-from molly.data import TokenDataset, TokenDatasetWriter, example_info, off_ranges
-from molly.ear import Chunker
+from molly.config import FRAME_RATE, FRAME_SIZE, TEXT_EPAD, TEXT_PAD
+from molly.data import TokenDataset, TokenDatasetWriter, TokenMixture, _batch, off_ranges
 from molly.generate import TEXT_FORCE, TEXT_FREE, TEXT_SPEAK
-from molly.notes import attention_mask, max_tokens, note_block, note_rows, with_notes
-from molly.prompts import SPACER_FRAMES, spacer_segment
 from molly.simulate import DONE, REPLY, Conversation, Timing, Turn, _Row
-from molly.speaker.evaluate import contrast, parse_templates
-from molly.speaker.profiles import ATTRIBUTES, STATE, covers, join, joined, state_labels
+from molly.speaker.evaluate import parse_templates
+from molly.speaker.profiles import ATTRIBUTES
 from molly.speaker.repair import OLD_MAX_LATENCY, OLD_TAIL, _old_gaps, repair_example
-from molly.speaker.text import DESCRIBE, answer, caption, random_profile
+from molly.speaker.text import DESCRIBE, answer
 
 K, P, T = 3, 4, 24  # streams, prompt frames and frames of the token datasets' examples
 WORD = 100  # any text token above PAD is a word
-CFG = tiny(dep_q=8)
 OPEN = {"nationality": ["American", "British", "Indian"], "native_language": ["american english", "british english"]}
-VOCAB = {a: list(v) for a, v in ATTRIBUTES.items() if v} | OPEN  # as `targets.vocabulary` makes it
-OPTIONS = {a: [*v, *sorted(joined(a))] for a, v in VOCAB.items()}  # as `evaluate._options` makes it
+OPTIONS = {a: list(v) for a, v in ATTRIBUTES.items() if v} | OPEN  # as `evaluate._options` makes it
 
 
 # -------------------------------------------------------------------------------- token datasets
@@ -102,20 +96,22 @@ def test_crop_shifts_masks() -> None:
         assert s == 0 and torch.equal(c, codes) and torch.equal(m, full)
 
 
-def test_example_info_notes() -> None:
-    """A crop's `written`: 0 stays 0, a note written before its window is seen from the prompt's end on,
-    one written inside it moves with the skip; a dataset without notes has none."""
+def test_batch() -> None:
+    """A batch holds each crop's prompt length, and the frame its speaker targets are scored from: the
+    example's dialogue frame `start`, less the frames the crop skips, counted from the crop's start."""
     with tempfile.TemporaryDirectory() as tmp:
-        _write(Path(tmp), [None] * 4)
-        notes = {"text": ["a", "b", "c", None], "tokens": [[10, 11], [12], [13, 14], None], "written": [0, 7, 13, 0]}
-        (Path(tmp) / "notes.json").write_text(json.dumps(notes))
+        codes = _write(Path(tmp), [None] * 3)
+        targets = {"labels": np.arange(6).reshape(3, 2), "xvector": np.ones((3, 4)), "start": np.array([0, 5, 12])}
+        np.savez(Path(tmp) / "speaker.npz", **targets, attributes=json.dumps({"gender": ["male", "female"]}))
         _write(Path(tmp) / "plain", [None])
-        ds, plain = TokenDataset(tmp), TokenDataset(Path(tmp) / "plain")
-        skip = 6  # the window: the example's frames 10 .. 17
-        picks = [(ds, i, ds.crop(i, P + 8, _At(skip))) for i in range(4)] + [(plain, 0, plain.crop(0, P + 8, _At(0)))]
-        info = example_info(picks)
-        assert info["prompt"].tolist() == [P] * 5 and info["notes"] == [*notes["tokens"], None]
-        assert info["written"].tolist() == [0, P, 13 - skip, 0, 0]
+        ds, skip = TokenDataset(tmp), 6
+        batch = _batch([(ds, i, ds.crop(i, P + 8, _At(skip))) for i in range(3)])
+        assert batch.codes.shape == (3, K, P + 8) and batch.prompt.tolist() == [P] * 3
+        assert torch.equal(batch.codes[2, :, P:], codes[2][:, P + skip : P + skip + 8])
+        assert batch.speaker["start"].tolist() == [P, P, P + 12 - skip]
+        assert torch.equal(batch.speaker["labels"], torch.from_numpy(targets["labels"]))
+        mixed = TokenMixture(f"{tmp}:1,{tmp}/plain:1").sample(4, P + 8, np.random.default_rng(0))
+        assert mixed.codes.shape == (4, K, P + 8) and mixed.speaker is None  # (not every example has targets)
 
 
 # ---------------------------------------------------------------------------------- simulation
@@ -205,88 +201,9 @@ def test_scripted_reply_onset() -> None:
     assert frames[end : end + 3] == [(TEXT_SPEAK, TEXT_EPAD), (TEXT_FORCE, WORD), (TEXT_FORCE, WORD + 1)]
 
 
-# ------------------------------------------------------------------------------------ profiles
-def test_join_and_cover() -> None:
-    """Neighbouring classes of a scale join into the class spanning both ("< 5'" joins with nothing),
-    and a joined class covers the two it spans."""
-    assert join("age", "26-35", "36-45") == "26-45"
-    assert join("height", "5'4 - 5'7", "5'8 - 5'11") == "5'4 - 5'11"
-    assert join("weight", "100 - 120 lbs", "120 - 140 lbs") == "100 - 140 lbs"
-    assert join("height", "< 5'", "5' - 5'3") is None
-    assert joined("age")["26-45"] == ("26-35", "36-45") and len(joined("age")) == len(ATTRIBUTES["age"]) - 1
-    assert len(joined("height")) == len(ATTRIBUTES["height"]) - 2 and "< 5'" not in str(joined("height"))
-    assert joined("gender") == joined("pitch") == {}
-    assert covers("age", "26-45", "36-45") and covers("age", "26-45", "26-35") and covers("age", "36-45", "36-45")
-    assert not covers("age", "26-45", "46-55") and not covers("age", None, "36-45")
-
-
-def test_state_labels() -> None:
-    """Mood and manner from EARS' file names, read speech for TIMIT, none for VoxCeleb2; the channel from a plan."""
-    ears = "ears_dataset_processed/train/p001/{}_0_160000.wav"
-
-    def labels(corpus: str, clip: str, plan: dict | None = None) -> dict:
-        return state_labels({"corpus": corpus, "clip": clip}, plan)
-
-    assert labels("ears", ears.format("emo_anger_sentences")) == {"mood": "upset", "manner": "normal"}
-    assert labels("ears", ears.format("emo_contentment_freeform")) == {"mood": "calm", "manner": "normal"}
-    assert labels("ears", ears.format("sentences_02_regular")) == {"mood": "neutral", "manner": "normal"}
-    assert labels("ears", ears.format("rainbow_01_whisper")) == {"manner": "whispering"}
-    assert labels("timit", "timit_dataset/train/DR6/MABC0/SA1.WAV") == {"mood": "neutral", "manner": "normal"}
-    vox = "voxceleb2_dataset/test/id00017/7t6lfzvVaTM/00005.wav"
-    assert labels("voxceleb2", vox) == {}
-    assert labels("voxceleb2", vox, {"noise": None, "rt60": None}) == {"background": "quiet", "room": "dry"}
-    noisy = {"noise": {"kind": "pink", "snr": 10.0}, "rt60": 0.4}
-    assert labels("voxceleb2", vox, noisy) == {"background": "noisy", "room": "echoey"}
-    faint = {"noise": {"kind": "pink", "snr": 25.0}, "rt60": 0.3}
-    whisper = {"manner": "whispering", "background": "quiet", "room": "dry"}
-    assert labels("ears", ears.format("rainbow_01_whisper"), faint) == whisper
-
-
-# ---------------------------------------------------------------------------------------- text
-def test_caption() -> None:
-    """A note words a profile in `_NOTED`'s order, skips what it does not know or what goes without saying,
-    words a joined age as a range and drops its last fields first when it is too long."""
-    profile = {"pitch": "low", "age": "26-35", "gender": "male", "colour": "blue", "manner": "normal", "room": "dry"}
-    first = "The user's voice: sounds male, between twenty six and thirty five years old"
-    assert caption(profile) == first + ", a deep voice."
-    assert caption(profile, max_words=10) == first + "."
-    assert caption(profile, max_words=9) == "The user's voice: sounds male."
-    assert caption({"room": "echoey", "background": "quiet", "manner": "whispering"}) == (
-        "The user's voice: is whispering, a quiet background, an echoey room."
-    )
-    assert caption({"age": "26-45"}) == "The user's voice: between twenty six and forty five years old."
-    assert caption({"height": "< 5'", "dialect": "Army Brat"}) == (
-        "The user's voice: a mixed American accent, under five feet tall."
-    )
-    assert caption({}) == caption({"manner": "normal"}) == "The user's voice: nothing is known yet."
-
-
-def test_cannot_tell() -> None:
-    """Asked about an attribute its labels lack, the agent says it cannot tell and names no value."""
-    labels = {"gender": "female", "age": "36-45", "pitch": "high", "nationality": "British"}
-    for attribute in ATTRIBUTES:
-        known = {a: v for a, v in labels.items() if a != attribute}
-        for seed in range(6):
-            said = answer(attribute, known, np.random.default_rng(seed))
-            assert "can't" in said or "not sure" in said, said
-            assert not any(parse_templates(said, list(ATTRIBUTES), OPTIONS).values()), said
-
-
-def test_random_profile() -> None:
-    """A random profile holds every attribute of `include`, and only values a note can state, joined
-    classes as well as plain ones."""
-    valid = {a: {*v, *joined(a)} for a, v in VOCAB.items()} | {a: set(v) for a, v in STATE.items()}
-    include, ages = ("age", "mood", "native_language"), set()
-    for seed in range(200):
-        profile = random_profile(VOCAB, np.random.default_rng(seed), include)
-        assert set(include) <= profile.keys() and all(v in valid[a] for a, v in profile.items()), profile
-        ages.add(profile["age"])
-    assert ages == valid["age"]
-
-
 # ---------------------------------------------------------------------------------- evaluation
 def test_parse_templates() -> None:
-    """Every template answer about an attribute with closed classes parses back to its value, joined ones too."""
+    """Every template answer about an attribute with closed classes parses back to its value."""
     for attribute in (a for a, classes in ATTRIBUTES.items() if classes):
         for value in OPTIONS[attribute]:
             for seed in range(8):  # (every template)
@@ -302,24 +219,11 @@ def test_parse_overlapping_phrases() -> None:
     said = answer("nationality", {"nationality": "American"}, rng)
     assert parse_templates(said, both, OPTIONS) == {"nationality": "American", "native_language": None}
     assert parse_templates("Your voice sounds female.", ["gender"], OPTIONS) == {"gender": "female"}
-    wide = "You sound like you're between twenty six and forty five years old."
-    assert parse_templates(wide, ["age"], OPTIONS) == {"age": "26-45"}
     # ("Black or African American", "British English": no nationality)
     labels = {"gender": "female", "age": "36-45", "ethnicity": "black", "native_language": "british english"}
     labels |= {"height": "5'4 - 5'7", "pitch": "high", "rate": "fast", "loudness": "quiet"}
     described = answer(DESCRIBE, labels, rng)
     assert parse_templates(described, [*labels, "nationality"], OPTIONS) == {**labels, "nationality": None}
-
-
-def test_contrast() -> None:
-    """A contrasting user differs in every attribute it states, and states nothing the profile lacks."""
-    for seed in range(100):
-        rng = np.random.default_rng(seed)
-        profile = random_profile(VOCAB, rng)
-        other = contrast(profile, VOCAB, rng)
-        assert other.keys() <= profile.keys() and all(other[a] != profile[a] for a in other), (profile, other)
-    other = contrast({"gender": "male", "age": "26-35", "pitch": "high"}, VOCAB, np.random.default_rng(0))
-    assert other == {"gender": "female", "age": "66-75", "pitch": "low"}  # the far end of each scale
 
 
 # -------------------------------------------------------------------------------------- repair
@@ -357,123 +261,6 @@ def test_repair_example() -> None:
     length, mask, unanswered = repair_example(text, plan, {"turns": marks[:2], "truncated": True})
     assert length == len(text) and unanswered == 1
     assert np.array_equal(mask[:r1], expected[:r1]) and not mask[r1:].any()
-
-
-# ----------------------------------------------------------------------------------------- ear
-def _silence(n: int) -> list[np.ndarray]:
-    return [np.zeros(FRAME_SIZE, np.float32) for _ in range(n)]
-
-
-def _noise(n: int, level: float, rng: np.random.Generator) -> list[np.ndarray]:
-    return [(level * rng.standard_normal(FRAME_SIZE)).astype(np.float32) for _ in range(n)]
-
-
-def _chunks(chunker: Chunker, frames: list[np.ndarray]) -> list[tuple[int, int]]:
-    """The chunks `frames` make: the frame that completed each, and its length in frames."""
-    out = [(i, chunker.push(f)) for i, f in enumerate(frames)]
-    return [(i, len(c) // FRAME_SIZE) for i, c in out if c is not None]
-
-
-def test_chunker_sizes() -> None:
-    """Speech comes out in chunks of `size` frames; `first` sizes the first chunk alone."""
-    rng = np.random.default_rng(0)
-    speech = _noise(16, 0.1, rng)
-    chunker = Chunker(size=8, least=4)
-    chunks = [c for c in map(chunker.push, _silence(10) + speech) if c is not None]
-    assert [len(c) for c in chunks] == [8 * FRAME_SIZE] * 2 and np.array_equal(chunks[0], np.concatenate(speech[:8]))
-    assert _chunks(Chunker(size=8, least=4, first=3), _silence(10) + speech) == [(12, 3), (20, 8)]
-
-
-def test_chunker_pause() -> None:
-    """A pause of `pause` quiet frames hands out the speech so far if it has `least` frames; less waits
-    for more speech."""
-    rng = np.random.default_rng(1)
-    chunker = Chunker(size=8, least=4, pause=3, stale=10)
-    assert _chunks(chunker, _silence(10) + _noise(5, 0.1, rng) + _silence(3)) == [(17, 5)]
-    assert _chunks(chunker, _noise(3, 0.1, rng) + _silence(4) + _noise(5, 0.1, rng)) == [(11, 8)]
-
-
-def test_chunker_drops_stray_frames() -> None:
-    """A few loud frames and then `stale` quiet ones are dropped: they are in no chunk."""
-    rng = np.random.default_rng(2)
-    later = _noise(8, 0.1, rng)
-    chunker = Chunker(size=8, least=4, pause=3, stale=10)
-    chunks = [c for c in map(chunker.push, _silence(10) + _noise(2, 0.1, rng) + _silence(12) + later) if c is not None]
-    assert len(chunks) == 1 and np.array_equal(chunks[0], np.concatenate(later))
-
-
-def test_chunker_noise_floor() -> None:
-    """Over a constant noise floor only what rises above it is speech: the floor alone makes no chunk."""
-    rng = np.random.default_rng(3)
-    chunker = Chunker(size=8, least=4, pause=3, stale=10)
-    assert _chunks(chunker, _noise(150, 0.001, rng)) == []
-    talk = [f + s for f, s in zip(_noise(8, 0.001, rng), _noise(8, 0.1, rng), strict=True)]
-    assert _chunks(chunker, talk + _noise(150, 0.001, rng)) == [(7, 8)]
-
-
-# --------------------------------------------------------------------------------------- notes
-def test_note_block() -> None:
-    """A slot holds the note's rows, then filler ending in copies of the rows before it (the initial tokens
-    if there are too few); a note too long for it is refused."""
-    frames, tail = 20, 1 + CFG.max_delay
-    before = torch.randint(0, 2048, (CFG.num_streams, 5))
-    tokens = list(range(10, 10 + max_tokens(CFG, frames)))
-    block, used = note_block(tokens, frames, before, CFG)
-    assert block.shape == (CFG.num_streams, frames) and used == len(tokens) + SPACER_FRAMES
-    assert torch.equal(block[:, :used], note_rows(tokens)) and torch.equal(block[:, used:], before[:, -tail:])
-    empty, used = note_block(None, frames, before, CFG)
-    assert used == 0 and torch.equal(empty[:, :-tail], spacer_segment(frames - tail))
-    assert torch.equal(empty[:, -tail:], before[:, -tail:])
-    initial = torch.tensor(CFG.initial_tokens)[:, None].expand(-1, tail)
-    for few in (0, tail - 1):
-        assert torch.equal(note_block([10, 11], frames, before[:, :few], CFG)[0][:, -tail:], initial)
-    try:
-        note_block([*tokens, 10], frames, before, CFG)
-    except ValueError:
-        pass
-    else:
-        raise AssertionError("a note longer than its slot was accepted")
-
-
-def test_attention_mask() -> None:
-    """Causal; the slot's keys hidden from the steps outside it, except the note's rows from `written` on."""
-    mask = attention_mask(8, torch.tensor([2]), 3, torch.tensor([2]), torch.tensor([6]))
-    assert ["".join(str(int(x)) for x in row) for row in mask[0, 0]] == [
-        "10000000",
-        "11000000",
-        "11100000",  # the slot (steps 2 .. 4) sees the prompt and itself
-        "11110000",
-        "11111000",
-        "11000100",  # after it, before the note is written: none of it
-        "11110110",  # from `written` on: the note's two rows, never the filler
-        "11110111",
-    ]
-    start, used, written = torch.tensor([0, 3, 5]), torch.tensor([4, 0, 2]), torch.tensor([20, 0, 9])
-    mask = attention_mask(16, start, 6, used, written)[:, 0]
-    assert mask.shape == (3, 16, 16) and mask.any(-1).all() and not mask.triu(1).any()
-
-
-def test_with_notes() -> None:
-    """Every example gets a slot after its prompt: codes and loss mask move along, the loss is off on the
-    slot, and the note is seen from the step its `written` frame moved to."""
-    B, L, frames = 2, 12, 20
-    codes = torch.randint(0, 2048, (B, CFG.num_streams, L))
-    loss = torch.rand(B, L) < 0.7
-    prompt, written, notes = torch.tensor([3, 0]), torch.tensor([5, 0]), [[10, 11, 12], None]
-    out, out_loss, attention, start = with_notes(codes, loss, prompt, notes, written, CFG, frames)
-    n = L + frames
-    assert out.shape == (B, CFG.num_streams, n) and out_loss.shape == (B, n) and attention.shape == (B, 1, n, n)
-    assert start.tolist() == [3 + frames, frames]
-    for b, p in enumerate(prompt.tolist()):
-        assert torch.equal(out[b, :, :p], codes[b, :, :p]) and torch.equal(out[b, :, p + frames :], codes[b, :, p:])
-        assert torch.equal(out[b, :, p : p + frames], note_block(notes[b], frames, codes[b, :, :p], CFG)[0])
-        assert not out_loss[b, p : p + frames].any()
-        assert torch.equal(out_loss[b, :p], loss[b, :p]) and torch.equal(out_loss[b, p + frames :], loss[b, p:])
-    note = slice(3, 3 + 3 + SPACER_FRAMES)  # row 0's note: hidden from frame 4's step, seen from frame 5's
-    assert not attention[0, 0, 4 + frames, note].any() and attention[0, 0, 5 + frames, note].all()
-    per_stream = loss[:, None].expand(-1, CFG.num_streams, -1)
-    _, out_loss, _, _ = with_notes(codes, per_stream, prompt, notes, written, CFG, frames)
-    assert out_loss.shape == (B, CFG.num_streams, n) and not out_loss[0, :, 3 : 3 + frames].any()
 
 
 if __name__ == "__main__":

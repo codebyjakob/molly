@@ -23,10 +23,8 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from ..checkpoint import PERSONAPLEX_REPO, load_text_tokenizer
 from ..config import TEXT_PAD
 from ..data import TokenDataset, TokenDatasetWriter
-from .build import write_notes
 from .plan import load_plans
 
 # The simulator's timing when those builds were made, in frames.
@@ -65,8 +63,8 @@ def repair_example(text: np.ndarray, plan: dict, meta: dict) -> tuple[int, np.nd
     return length, mask, unanswered
 
 
-def repair(src: str | Path, dst: str | Path, repo: str = PERSONAPLEX_REPO) -> None:
-    """Write the repaired copy of the build `src` to `dst`, with a note for every example."""
+def repair(src: str | Path, dst: str | Path) -> None:
+    """Write the repaired copy of the build `src` to `dst`."""
     src, dst = Path(src).resolve(), Path(dst)
     dst.mkdir(parents=True, exist_ok=True)
     for item in sorted(src.iterdir()):  # what a build adds to is copied, the rest is shared
@@ -100,4 +98,3 @@ def repair(src: str | Path, dst: str | Path, repo: str = PERSONAPLEX_REPO) -> No
             flush=True,
         )
     (dst / "build.json").write_text(json.dumps({"repaired_from": str(src)}, indent=1))
-    write_notes(dst, load_text_tokenizer(repo))

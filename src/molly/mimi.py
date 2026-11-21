@@ -21,7 +21,8 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
-from .config import FRAME_RATE, FRAME_SIZE, SAMPLE_RATE, TransformerConfig
+from .config import FRAME_SIZE, TransformerConfig
+from .cuda_graph import capture
 from .modules.transformer import KVCache, Transformer
 
 
@@ -119,10 +120,6 @@ class SEANetConfig:
     n_residual_layers: int = 1
     dilation_base: int = 2
     compress: int = 2
-
-    @property
-    def hop_length(self) -> int:
-        return math.prod(self.ratios)
 
 
 class SEANet(nn.Module):
@@ -225,10 +222,6 @@ def _mimi_transformer() -> TransformerConfig:
 
 
 class Mimi(nn.Module):
-    sample_rate = SAMPLE_RATE
-    frame_rate = FRAME_RATE
-    frame_size = FRAME_SIZE
-
     def __init__(self, seanet: SEANetConfig = SEANetConfig(), num_codebooks: int = 8):
         super().__init__()
         dim = seanet.dimension
@@ -279,7 +272,7 @@ class Mimi(nn.Module):
     # -- frame-by-frame streaming -------------------------------------------------------------
     @contextmanager
     def streaming(self, batch_size: int = 1, cuda_graph: bool | None = None) -> Iterator[Mimi]:
-        """Streaming mode: feed multiples of `frame_size` samples to `encode`, frames to
+        """Streaming mode: feed multiples of `FRAME_SIZE` samples to `encode`, frames to
         `decode`, or single frames to `encode_frame` / `decode_frame` (CUDA graphs)."""
         self.start_streaming(batch_size, cuda_graph)
         try:
@@ -297,14 +290,12 @@ class Mimi(nn.Module):
             m.start_streaming(batch_size)
         self.reset_streaming()
         if (self.device.type == "cuda") if cuda_graph is None else cuda_graph:
-            k = self.num_codebooks
+            pcm = torch.zeros(batch_size, 1, FRAME_SIZE, device=self.device)
+            codes = torch.zeros(batch_size, self.num_codebooks, dtype=torch.long, device=self.device)
+            state = self._state_tensors()
             self._graphs = {
-                "encode": _Graphed(
-                    self, self._encode_frame, torch.zeros(batch_size, 1, FRAME_SIZE, device=self.device)
-                ),
-                "decode": _Graphed(
-                    self, self._decode_frame, torch.zeros(batch_size, k, dtype=torch.long, device=self.device)
-                ),
+                "encode": _Graphed(self._encode_frame, pcm, state),
+                "decode": _Graphed(self._decode_frame, codes, state),
             }
 
     def reset_streaming(self) -> None:
@@ -346,24 +337,11 @@ class Mimi(nn.Module):
 
 
 class _Graphed:
-    """Replays `fn(static_input)` as a CUDA graph; captured right away from a snapshot of the
-    streaming state, which is restored afterwards (warm-up runs advance it)."""
+    """`fn(x)` replayed as a CUDA graph on a static copy of its input."""
 
-    def __init__(self, mimi: Mimi, fn: Callable[[Tensor], Tensor], example: Tensor) -> None:
-        state = [t.clone() for t in mimi._state_tensors()]
+    def __init__(self, fn: Callable[[Tensor], Tensor], example: Tensor, state: list[Tensor]) -> None:
         self.input = example.clone()
-        with torch.no_grad():
-            side = torch.cuda.Stream()
-            side.wait_stream(torch.cuda.current_stream())
-            with torch.cuda.stream(side):
-                for _ in range(2):
-                    fn(self.input)
-            torch.cuda.current_stream().wait_stream(side)
-            self.graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(self.graph):
-                self.output = fn(self.input)
-        for dst, src in zip(mimi._state_tensors(), state, strict=True):
-            dst.copy_(src)
+        self.graph, self.output = capture(lambda: fn(self.input), state)
 
     def __call__(self, x: Tensor) -> Tensor:
         self.input.copy_(x)

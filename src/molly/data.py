@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 from collections import deque
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -39,14 +40,12 @@ def align_text(
     tokenize: Callable[[str], list[int]],
     num_frames: int,
     frame_rate: float = FRAME_RATE,
-    keep_and_shift: bool = False,
 ) -> Tensor:
     """Place word tokens on the frame grid (port of moshi-finetune's `Interleaver`).
 
     A word's tokens start at the first frame that overlaps its start time and occupy consecutive
-    frames; the padding frame right before a word becomes `EPAD`; everything else is `PAD`.
-    With `keep_and_shift=False` a word that arrives before the previous one is fully written
-    replaces the remaining tokens (reference default); `True` queues them instead.
+    frames; the padding frame right before a word becomes `EPAD`; everything else is `PAD`. A
+    word that starts before the previous one is fully written replaces its remaining tokens.
     `tokenize` is e.g. `sentencepiece_processor.encode`.
     """
     words = sorted((w for w in words if w[1] < w[2]), key=lambda w: w[1])
@@ -55,8 +54,7 @@ def align_text(
     i = 0
     for t in range(num_frames):
         while i < len(words) and words[i][1] * frame_rate < t + 1:
-            toks = tokenize(words[i][0].strip())
-            queue = deque([*queue, *toks]) if keep_and_shift else deque(toks)
+            queue = deque(tokenize(words[i][0].strip()))
             i += 1
         if queue:
             if t > 0 and tokens[t - 1] == TEXT_PAD:
@@ -98,77 +96,96 @@ def collate(examples: Sequence[tuple[Tensor, Tensor]], length: int | None = None
 
 
 # ----------------------------------------------------------------------------- token datasets
+@dataclass
+class Batch:
+    """Examples cropped to at most one length and padded to the longest (`TokenDataset.sample`)."""
+
+    codes: Tensor  # [B, K, T], padded with `ZERO_TOKEN`
+    loss_mask: Tensor  # [B, T] bool
+    prompt: Tensor  # [B] system-prompt frames of each example
+    # The speaker embedding's proxy targets, if every example has them (`molly speaker targets`):
+    # `labels[B, A]` class ids (-1 = unknown), `xvector[B, X]` and `start[B]`, the frame of the
+    # crop from which the embedding is scored.
+    speaker: dict[str, Tensor] | None = None
+
+    def to(self, device: str | torch.device) -> Batch:
+        device = torch.device(device)
+        move = lambda t: t.to(device, non_blocking=True)
+        codes = self.codes.pin_memory() if device.type == "cuda" else self.codes
+        speaker = None if self.speaker is None else {k: move(v) for k, v in self.speaker.items()}
+        return Batch(move(codes), move(self.loss_mask), move(self.prompt), speaker)
+
+
+Crop = tuple["TokenDataset", int, tuple[Tensor, Tensor, int]]  # dataset, example, `TokenDataset.crop` of it
+
+
 class TokenDataset:
     """Prepared examples: `tokens.bin` (int16, `[frames, streams]`, all examples back to back)
-    and `index.json` (`{"num_streams": K, "examples": [[offset, length, prompt_frames], ...]}`,
-    plus optional `"masks"`: per example, the `[start, end)` frame ranges after the prompt that
-    are not trained on, e.g. where a simulated agent was silenced against its will).
-    Optional files next to them say more about every example: `notes.json` the note the model is
-    given with it (`molly.notes`: `{"text": [...], "tokens": [[ids] | null, ...], "written":
-    [frame, ...]}`, the frame of the example from which the note is seen, 0 = throughout), and
-    `speaker.npz` the proxy targets of a speaker embedding (`molly speaker targets`): `labels`,
-    `xvector`, `start` and the `attributes` vocabulary."""
+    and `index.json`:
+
+        num_streams   K
+        examples      [[offset, length, prompt_frames], ...]
+        meta          optional, per example: what its writer stored (e.g. an id)
+        masks         optional, per example: the `[start, end)` frame ranges after the prompt that
+                      are not trained on, e.g. where a simulated agent was silenced against its will
+
+    An optional `speaker.npz` next to them holds the speaker embedding's proxy targets of every
+    example (`molly speaker targets`): `labels`, `xvector`, `start` and the `attributes` vocabulary.
+    """
 
     def __init__(self, path: str | Path) -> None:
         path = Path(path)
-        meta = json.loads((path / "index.json").read_text())
-        self.num_streams = meta["num_streams"]
-        self.examples = np.asarray(meta["examples"], dtype=np.int64).reshape(-1, 3)
-        self.meta = meta.get("meta", [])  # per-example metadata, if the writer stored any
-        self.masks = meta.get("masks") or [[] for _ in self.examples]
+        index = json.loads((path / "index.json").read_text())
+        self.num_streams = index["num_streams"]
+        self.examples = np.asarray(index["examples"], dtype=np.int64).reshape(-1, 3)
+        self.meta = index.get("meta", [])
+        self.masks = index.get("masks") or [[] for _ in self.examples]
         self.tokens = np.memmap(path / "tokens.bin", dtype=np.int16, mode="r").reshape(-1, self.num_streams)
-        targets, notes = path / "speaker.npz", path / "notes.json"
+        targets = path / "speaker.npz"
         self.speaker = dict(np.load(targets)) if targets.exists() else None
-        self.notes = json.loads(notes.read_text()) if notes.exists() else None
+
+    def __len__(self) -> int:
+        return len(self.examples)
+
+    @property
+    def num_frames(self) -> int:
+        return int(self.examples[:, 1].sum())
 
     @property
     def speaker_attributes(self) -> dict[str, list[str]] | None:
         """Label vocabulary of the speaker targets (attribute -> class names), if any."""
         return None if self.speaker is None else json.loads(str(self.speaker["attributes"]))
 
-    def __len__(self) -> int:
-        return len(self.examples)
-
-    @property
-    def has_notes(self) -> bool:
-        return self.notes is not None
-
-    @property
-    def num_frames(self) -> int:
-        return int(self.examples[:, 1].sum())
-
     def __getitem__(self, i: int) -> tuple[Tensor, Tensor]:
         """Whole example `i`: `(codes[K, T], loss_mask[T])`."""
-        offset, length, prompt = self.examples[i]
+        offset, length, _ = (int(v) for v in self.examples[i])
         codes = torch.from_numpy(self.tokens[offset : offset + length].T.astype(np.int64))
-        return codes, torch.from_numpy(self._mask(i, 0, int(length)))
+        return codes, self._mask(i, 0, length)
 
-    def _mask(self, i: int, skip: int, length: int) -> np.ndarray:
+    def _mask(self, i: int, skip: int, length: int) -> Tensor:
         """Loss mask of example `i` once `skip` dialogue frames are cut out after its prompt."""
         prompt = int(self.examples[i, 2])
         mask = np.arange(length) >= min(prompt, length)
         for a, b in self.masks[i]:
             mask[max(prompt, a - skip) : max(prompt, b - skip)] = False
-        return mask
+        return torch.from_numpy(mask)
 
     def crop(self, i: int, length: int, rng: np.random.Generator) -> tuple[Tensor, Tensor, int]:
         """Example `i` cut to at most `length` frames: the full prompt, then a random window of
-        the dialogue (a fresh start position every time it is drawn). Also returns how many
-        dialogue frames the window skips."""
+        the dialogue (a fresh start position every time it is drawn). Returns its codes, its loss
+        mask and how many dialogue frames the window skips."""
         offset, total, prompt = (int(v) for v in self.examples[i])
         window = min(total - prompt, max(0, length - prompt))
-        start = offset + prompt + int(rng.integers(0, total - prompt - window + 1))
+        skip = int(rng.integers(0, total - prompt - window + 1))
+        start = offset + prompt + skip
         rows = np.concatenate((self.tokens[offset : offset + min(prompt, length)], self.tokens[start : start + window]))
-        skip = start - offset - prompt
-        return torch.from_numpy(rows.T.astype(np.int64)), torch.from_numpy(self._mask(i, skip, len(rows))), skip
+        return torch.from_numpy(rows.T.astype(np.int64)), self._mask(i, skip, len(rows)), skip
 
-    def sample(self, batch_size: int, length: int, rng: np.random.Generator, targets: bool = False):
-        """A random batch `(codes[B, K, T], loss_mask[B, T])` of examples cropped to `length`
-        frames, padded with `ZERO_TOKEN` to the longest one (`T <= length`): no compute is spent
-        on padding beyond what the batch needs. With `targets`, also what else is known of the
-        examples (see `example_info`)."""
-        idx = rng.integers(0, len(self), batch_size)
-        return _batch([(self, int(i), self.crop(int(i), length, rng)) for i in idx], targets)
+    def sample(self, batch_size: int, length: int, rng: np.random.Generator) -> Batch:
+        """A random batch of examples cropped to `length` frames and padded with `ZERO_TOKEN` to
+        the longest of them (`T <= length`): no compute is spent on padding beyond what it needs."""
+        examples = (int(i) for i in rng.integers(0, len(self), batch_size))
+        return _batch([(self, i, self.crop(i, length, rng)) for i in examples])
 
 
 class TokenMixture:
@@ -191,57 +208,30 @@ class TokenMixture:
         return sum(d.num_frames for d in self.datasets)
 
     @property
-    def has_notes(self) -> bool:
-        return any(d.has_notes for d in self.datasets)
-
-    @property
     def speaker_attributes(self) -> dict[str, list[str]] | None:
         vocabularies = [d.speaker_attributes for d in self.datasets]
         if any(v != vocabularies[0] for v in vocabularies):
             raise ValueError("the datasets' speaker targets use different label vocabularies")
         return vocabularies[0]
 
-    def sample(self, batch_size: int, length: int, rng: np.random.Generator, targets: bool = False):
-        which = rng.choice(len(self.datasets), batch_size, p=self.weights)
-        picks = []
-        for d in (self.datasets[w] for w in which):
+    def sample(self, batch_size: int, length: int, rng: np.random.Generator) -> Batch:
+        crops = []
+        for d in [self.datasets[w] for w in rng.choice(len(self.datasets), batch_size, p=self.weights)]:
             i = int(rng.integers(0, len(d)))
-            picks.append((d, i, d.crop(i, length, rng)))
-        return _batch(picks, targets)
+            crops.append((d, i, d.crop(i, length, rng)))
+        return _batch(crops)
 
 
-def _batch(picks: list[tuple[TokenDataset, int, tuple[Tensor, Tensor, int]]], targets: bool):
-    codes, mask = collate([crop[:2] for _, _, crop in picks])
-    return (codes, mask, example_info(picks)) if targets else (codes, mask)
-
-
-def example_info(picks: list[tuple[TokenDataset, int, tuple[Tensor, Tensor, int]]]) -> dict:
-    """What is known of `(dataset, example, crop)` picks besides their tokens:
-
-        prompt[B]   the frames of system prompt before each dialogue
-        notes       each example's note as text token ids, or None (if any dataset has notes)
-        written[B]  the frame of the crop from which its note is seen (0: throughout)
-        labels[B, A], xvector[B, X], start[B]
-                    speaker-embedding targets, if every dataset has them: class ids (-1 =
-                    unknown), the x-vector, the first dialogue frame of the crop to score
-    """
-    prompts = [min(int(d.examples[i, 2]), crop[0].shape[-1]) for d, i, crop in picks]
-    info: dict = {"prompt": torch.tensor(prompts)}
-    if any(d.notes is not None for d, _, _ in picks):
-        notes, written = [], []
-        for (d, i, crop), prompt in zip(picks, prompts, strict=True):
-            notes.append(d.notes["tokens"][i] if d.notes else None)
-            at = int(d.notes["written"][i]) if d.notes else 0
-            # Written before the crop's window: seen from its first dialogue frame on.
-            written.append(max(prompt, at - crop[2]) if at > 0 else 0)
-        info |= {"notes": notes, "written": torch.tensor(written)}
-    if all(d.speaker is not None for d, _, _ in picks):
-        info |= {
-            "labels": torch.from_numpy(np.stack([d.speaker["labels"][i] for d, i, _ in picks]).astype(np.int64)),
-            "xvector": torch.from_numpy(np.stack([d.speaker["xvector"][i] for d, i, _ in picks]).astype(np.float32)),
-            "start": torch.tensor([max(0, int(d.speaker["start"][i]) - crop[2]) for d, i, crop in picks]),
-        }
-    return info
+def _batch(crops: list[Crop]) -> Batch:
+    codes, mask = collate([(c, m) for _, _, (c, m, _) in crops])
+    prompt = torch.tensor([min(int(d.examples[i, 2]), c.shape[-1]) for d, i, (c, _, _) in crops])
+    if not all(d.speaker is not None for d, _, _ in crops):
+        return Batch(codes, mask, prompt)
+    targets = lambda key, dtype: torch.from_numpy(np.stack([d.speaker[key][i] for d, i, _ in crops]).astype(dtype))
+    # (`start` counts dialogue frames of the whole example)
+    start = [max(0, int(d.speaker["start"][i]) - skip) for d, i, (_, _, skip) in crops]
+    speaker = {"labels": targets("labels", np.int64), "xvector": targets("xvector", np.float32)}
+    return Batch(codes, mask, prompt, speaker | {"start": prompt + torch.tensor(start)})
 
 
 def open_tokens(spec: str | Path) -> TokenDataset | TokenMixture:

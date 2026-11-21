@@ -23,6 +23,7 @@ from .config import FRAME_RATE, SAMPLE_RATE, TEXT_PAD
 SILENCE_TOKENS = (948, 243, 1178, 546, 1736, 1030, 1978, 2008)
 SINE_TOKENS = (430, 1268, 381, 1611, 1095, 1495, 56, 472)
 SPACER_FRAMES = int(0.5 * FRAME_RATE)  # 6
+DEFAULT_ROLE = "You are a wise and friendly teacher. Answer questions or provide advice in a clear and engaging way."
 
 
 def wrap_system_tags(text: str) -> str:

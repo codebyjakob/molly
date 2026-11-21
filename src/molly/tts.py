@@ -32,17 +32,12 @@ class TTSJob:
     seed: int = 0
 
 
-def cache_path(job: TTSJob, cache: str | Path) -> Path:
-    """Where `synthesize` keeps the output of `job`."""
-    return Path(cache) / f"{hashlib.sha1(json.dumps(asdict(job)).encode()).hexdigest()[:20]}.flac"
-
-
 def synthesize(jobs: Iterable[TTSJob], cache: str | Path, workers: int = 1) -> dict[TTSJob, Path]:
     """Synthesize every job whose output is missing; returns each job's 16 kHz FLAC path.
     `workers` processes share the jobs, spread round-robin over the visible GPUs (one VoxCPM2,
     ~5 GB, per process; generation is latency-bound, so a large GPU can host several)."""
     cache = Path(cache)
-    paths = {job: cache_path(job, cache) for job in jobs}
+    paths = {job: cache / f"{hashlib.sha1(json.dumps(asdict(job)).encode()).hexdigest()[:20]}.flac" for job in jobs}
     todo = [{**asdict(job), "out": str(path)} for job, path in paths.items() if not path.exists()]
     if not todo:
         return paths

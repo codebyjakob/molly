@@ -22,26 +22,20 @@ ends with its own conversation, however long the batch's other rows go on.
 Not every frame is worth learning from. `Simulated.mask` marks the frames to train on: it is off
 where the agent was silenced against its will (a listening turn) and where it left a turn
 unanswered, so fine-tuning on the grids does not teach the model to keep quiet.
-
-A `listener` (`molly.ear`) can hear the user channel along with the model and write it notes
-(`molly.notes`), e.g. the user's voice profile once it has heard enough of them; the notes are
-recorded with the grid.
 """
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 
 import numpy as np
 import torch
 from torch import Tensor
 
-from .chat import fit_batch
 from .config import FRAME_RATE, FRAME_SIZE, TEXT_EPAD, TEXT_PAD
-from .generate import TEXT_FORCE, TEXT_FREE, TEXT_SPEAK, DuplexGenerator
+from .generate import TEXT_FORCE, TEXT_FREE, TEXT_SPEAK, DuplexGenerator, fit_batch
 from .lm import DuplexLM
 from .mimi import Mimi
-from .notes import NOTE_FRAMES
 from .sampling import SamplingConfig
 
 
@@ -62,11 +56,10 @@ class Conversation:
 @dataclass
 class Simulated:
     codes: Tensor  # [17, T] aligned dialogue (text, agent codes, user codes), CPU
-    turns: list[tuple[int, int, int]] = field(default_factory=list)  # user start, user end, reply end
-    truncated: bool = False  # hit the frame limit before the conversation ended
-    mask: Tensor | None = None  # [T] bool: frames to train the agent's streams on
-    unanswered: int = 0  # user turns the (free) agent did not reply to
-    notes: list[tuple[int, list[int]]] = field(default_factory=list)  # (first frame that saw it, note tokens)
+    turns: list[tuple[int, int, int]]  # per finished user turn: its start, its end, the reply's end
+    truncated: bool  # hit the frame limit before the conversation ended
+    mask: Tensor  # [T] bool: frames to train the agent's streams on
+    unanswered: int  # user turns the (free) agent did not reply to
 
 
 @dataclass(frozen=True)
@@ -211,9 +204,7 @@ class _Row:
 class Simulator:
     """Plays batches of conversations against `lm`; `capacity` (KV-cache frames) bounds prompt +
     conversation: longer conversations are cut there (`Simulated.truncated`). `batch_size=None`
-    takes as many rows as fit in free GPU memory. `listener`: hears every user frame (`hear`)
-    and says which rows get a new note (`notes`), see `molly.ear.Listener`; the model then needs
-    a note slot (`note_frames`, default: what it was trained with, or the standard slot)."""
+    takes as many rows as fit in free GPU memory."""
 
     def __init__(
         self,
@@ -224,31 +215,23 @@ class Simulator:
         sampling: SamplingConfig = SamplingConfig(),
         timing: Timing = Timing(),
         cuda_graph: bool | None = None,
-        listener=None,
-        note_frames: int | None = None,
     ) -> None:
         batch_size = batch_size or fit_batch(lm, capacity)
-        if listener is not None and note_frames is None:
-            note_frames = getattr(lm, "note_frames", 0) or NOTE_FRAMES
-        self.generator = DuplexGenerator(lm, batch_size, sampling, capacity, cuda_graph, note_frames)
-        self.mimi, self.timing, self.batch_size, self.listener = mimi, timing, batch_size, listener
+        self.generator = DuplexGenerator(lm, batch_size, sampling, capacity, cuda_graph)
+        self.mimi, self.timing, self.batch_size = mimi, timing, batch_size
         self.device = self.generator.device
         mimi.start_streaming(batch_size, cuda_graph)
 
     @torch.no_grad()
-    def run(self, prompt: Tensor, conversations: list[Conversation], context: list | None = None) -> list[Simulated]:
-        """Simulate up to `batch_size` conversations after the aligned system `prompt[17, P]`.
-        `context`: what the listener should know of each conversation (e.g. its plan)."""
+    def run(self, prompt: Tensor, conversations: list[Conversation]) -> list[Simulated]:
+        """Simulate up to `batch_size` conversations after the aligned system `prompt[17, P]`."""
         B, gen = self.batch_size, self.generator
         if not 0 < len(conversations) <= B:
             raise ValueError(f"expected 1..{B} conversations, got {len(conversations)}")
         gen.reset()
         self.mimi.reset_streaming()
         gen.prefill(prompt)
-        if self.listener is not None:
-            self.listener.reset(context or [None] * len(conversations))
         rows = [_Row(c, self.timing) for c in conversations]
-        notes: list[list[tuple[int, list[int]]]] = [[] for _ in rows]
         # Host staging buffers: refilled each frame after the previous frame's sync, so the async
         # copies out of them have completed.
         pinned = self.device.type == "cuda"
@@ -266,12 +249,6 @@ class Simulator:
                 codes, text.to(self.device, non_blocking=True), text_mode=mode.to(self.device, non_blocking=True)
             )
             user.append(codes)
-            if self.listener is not None:  # a note made of frames up to this one: seen from the next on
-                self.listener.hear(pcm_)
-                for b, tokens in self.listener.notes().items():
-                    if b < len(rows) and rows[b].phase != DONE:
-                        gen.write_note(tokens, b)
-                        notes[b].append((len(user), list(tokens)))
             if out is not None:
                 agent_text.append(out.text)
                 agent_audio.append(out.audio)
@@ -289,5 +266,5 @@ class Simulator:
             T = row.t if done else grid.shape[-1]
             marks = [tuple(m) for m in row.marks if len(m) == 3]
             mask = torch.tensor((row.train + [True] * T)[:T])
-            results.append(Simulated(grid[b, :, :T].clone(), marks, not done, mask, row.unanswered, notes[b]))
+            results.append(Simulated(grid[b, :, :T].clone(), marks, not done, mask, row.unanswered))
         return results

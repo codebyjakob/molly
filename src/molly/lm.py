@@ -26,8 +26,8 @@ from torch import Tensor, nn
 from .config import ZERO_TOKEN, LMConfig
 from .modules.layers import MultiEmbedding, RMSNorm
 from .modules.linear import Linear
-from .modules.transformer import DepthTransformer, KVCache, Transformer
-from .speaker_embedding import SpeakerEmbedding, dialogue_start
+from .modules.transformer import DepthCache, DepthTransformer, KVCache, Transformer
+from .speaker_embedding import SpeakerEmbedding
 
 
 # ------------------------------------------------------------------------------ delay patterns
@@ -37,21 +37,6 @@ def delay_codes(codes: Tensor, delays: Tensor, fill: Tensor) -> Tensor:
     src = torch.arange(T, device=codes.device)[None, :] - delays[:, None]  # [K, T]
     out = codes.gather(2, src.clamp(min=0).expand(B, K, T))
     return torch.where(src >= 0, out, fill.view(1, K, 1).to(codes.dtype))
-
-
-def undelay(x: Tensor, delays: Tensor, dim: int = 2) -> tuple[Tensor, Tensor]:
-    """Inverse of `delay_codes` along `dim` for any tensor `[B, K, T, ...]`.
-
-    Returns the aligned tensor and a `[K, T]` validity mask (the last `d_s` frames of stream `s`
-    have no step inside the window).
-    """
-    K, T = x.shape[1], x.shape[dim]
-    src = torch.arange(T, device=x.device)[None, :] + delays[:, None]  # [K, T]
-    index = src.clamp(max=T - 1)
-    shape = [1] * x.dim()
-    shape[1], shape[dim] = K, T
-    index = index.view(shape).expand(*x.shape[:dim], T, *x.shape[dim + 1 :])
-    return x.gather(dim, index), src < T
 
 
 # ------------------------------------------------------------------------------------ outputs
@@ -89,24 +74,23 @@ class DepthDecoder(nn.Module):
         self.transformer = DepthTransformer(d_cfg, cfg.dep_q, **kw)
         self.heads = Linear(d_cfg.dim, cfg.card, num_steps=cfg.dep_q, **kw)
 
+    def project(self, h: Tensor, num_steps: int) -> Tensor:
+        """Every step's input projection of the temporal states `h[N, D]` -> `[S, N, Dd]`."""
+        return self.in_proj(h.expand(num_steps, *h.shape))
+
     def forward(self, h: Tensor, prev: Tensor) -> Tensor:
         """Teacher-forced: `h[N, D]`, step-major `prev[S, N]` (streams 0..S-1) -> `[S, N, Dd]`."""
-        x = self.in_proj.forward_shared(h, prev.shape[0]) + self.embed(prev, dim=0)
-        return self.transformer(x)
+        return self.transformer(self.project(h, prev.shape[0]) + self.embed(prev))
 
     # -- streaming ----------------------------------------------------------------------------
-    def init_cache(self, batch_size: int, num_steps: int | None = None) -> tuple[Tensor, Tensor]:
+    def init_cache(self, batch_size: int, num_steps: int | None = None) -> DepthCache:
         return self.transformer.init_cache(batch_size, num_steps)
 
-    def project(self, h: Tensor, num_steps: int) -> Tensor:
-        """Per-step input projections of `h[B, D]` for the first steps at once -> `[S, B, Dd]`."""
-        return self.in_proj.forward_shared(h, num_steps)
-
-    def step(self, x: Tensor, prev_token: Tensor, s: int, cache: tuple[Tensor, Tensor]) -> Tensor:
+    def step(self, x: Tensor, prev_token: Tensor, s: int, cache: DepthCache) -> Tensor:
         """Logits `[B, card]` of depth step `s` from its projection `x[B, Dd]` and the token
         `prev_token[B]` of stream `s` (text for `s == 0`). Steps run in order 0, 1, ... per frame."""
-        x = self.transformer.step(x + self.embed.embed_stream(prev_token, s), s, cache)
-        return self.heads.step(x, s)
+        x = x[None] + self.embed(prev_token[None], s)  # step-major [1, B, Dd]
+        return self.heads(self.transformer.step(x, s, cache), s)[0]
 
 
 # ---------------------------------------------------------------------------------------- LM
@@ -139,17 +123,12 @@ class DuplexLM(nn.Module):
     def dtype(self) -> torch.dtype:
         return self.out_norm.weight.dtype
 
-    def embed_rows(self, rows: Tensor) -> Tensor:
-        """Temporal-transformer input of token rows `[..., K] -> [..., D]` (sum over streams)."""
-        return self.embed.summed(rows)
-
     # -- training -----------------------------------------------------------------------------
     def forward(
         self,
         codes: Tensor,
         loss_mask: Tensor | None = None,
         depth_steps: int | None = None,
-        attention: Tensor | None = None,
         prompt: Tensor | None = None,
     ) -> LMOutput:
         """Teacher-forced pass over aligned `codes[B, K, T]` (K = 1 + n_q, `ZERO_TOKEN` allowed).
@@ -157,10 +136,8 @@ class DuplexLM(nn.Module):
         `loss_mask` (aligned, `[B, T]` or `[B, K, T]`, True = train on it) removes e.g. the
         system prompt from the loss. `depth_steps` runs only the first depth steps; use 8 to skip
         predicting the user stream (steps are causal, so the agent outputs are unchanged).
-        `attention` (`[B, 1, T, T]` bool, True = step may attend to step) replaces plain causal
-        attention in the temporal transformer, e.g. to hide a note until it is written
-        (`molly.notes`). `prompt[B]` is where each dialogue starts, for a `speaker` embedding
-        (default: the first frame the loss mask trains on).
+        `prompt[B]` (the system-prompt frames of each example) is where a `speaker` embedding
+        starts listening; a model with one needs it.
         """
         cfg = self.cfg
         B, K, T = codes.shape
@@ -170,13 +147,14 @@ class DuplexLM(nn.Module):
 
         delayed = delay_codes(codes, self.delays, self.initial)  # targets of steps 0..T-1
         inputs = torch.cat((self.initial.view(1, K, 1).expand(B, K, 1), delayed[:, :, :-1]), dim=2)
-        x = self.embed_rows(inputs.transpose(1, 2))
+        x = self.embed.summed(inputs.transpose(1, 2))
         speaker = None
         if self.speaker is not None:
-            start = dialogue_start(loss_mask, B, codes.device) if prompt is None else prompt
-            speaker = self.speaker(codes[:, cfg.user_streams.start :], start, cfg.max_delay)
+            if prompt is None:
+                raise ValueError("a model with a speaker embedding needs the prompt lengths")
+            speaker = self.speaker(codes[:, cfg.user_streams.start :], prompt, cfg.max_delay)
             x = x + self.speaker.project(speaker).to(x.dtype)
-        h = self.out_norm(self.transformer(x, mask=attention))
+        h = self.out_norm(self.transformer(x))
         targets = delayed.transpose(1, 2)  # [B, T, K]
         valid = self._valid_targets(codes, loss_mask)  # [B, T, K]
 
@@ -215,15 +193,11 @@ class DuplexLM(nn.Module):
         return self.transformer.init_cache(batch_size, capacity)
 
     def temporal_step(
-        self,
-        rows: Tensor | None,
-        cache: KVCache,
-        embeddings: Tensor | None = None,
-        speaker: Tensor | None = None,
+        self, rows: Tensor | None, cache: KVCache, embeddings: Tensor | None = None, speaker: Tensor | None = None
     ) -> Tensor:
-        """Feed `rows[B, T, K]` (or precomputed `embeddings[B, T, D]`), plus the `speaker`
-        embedding `[B, T, E]` if any; returns normed `h[B, T, D]`."""
-        x = self.embed_rows(rows) if embeddings is None else embeddings
+        """Feed token `rows[B, T, K]` (or precomputed `embeddings[B, T, D]`), plus the `speaker`
+        embedding `[B, T, E]` if any; returns the normed temporal states `h[B, T, D]`."""
+        x = self.embed.summed(rows) if embeddings is None else embeddings
         if speaker is not None:
             x = x + self.speaker.project(speaker).to(x.dtype)
         return self.out_norm(self.transformer.step(x, cache))
@@ -259,6 +233,3 @@ class DuplexLM(nn.Module):
         layers share one compiled graph, so this compiles in seconds, not minutes)."""
         for layer in (*self.transformer.layers, *self.depth.transformer.layers):
             layer.compile(**kwargs)
-
-    def num_parameters(self) -> int:
-        return sum(p.numel() for p in self.parameters())

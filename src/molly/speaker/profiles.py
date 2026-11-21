@@ -52,26 +52,6 @@ ATTRIBUTES: dict[str, tuple[str, ...] | None] = {
 }
 ORDINAL = {"age", "height", "weight", "education", "pitch", "rate", "loudness"}
 MEASURED = ("pitch", "rate", "loudness")  # from the audio rather than the corpus metadata
-# Scales whose neighbouring classes join into a wider one (`join`), by what separates their bounds:
-# a listener unsure between two of them can still say "between 26 and 45".
-RANGED = {"age": "-", "height": " - ", "weight": " - "}
-# What a voice gives away for the moment rather than for good. A profile may carry these too;
-# they are known where the corpus or the rendering says so (`state_labels`), never asked about
-# with a template: open questions and tailored answers draw on them.
-STATE: dict[str, tuple[str, ...]] = {
-    "mood": ("neutral", "cheerful", "calm", "upset", "sad"),
-    "manner": ("normal", "whispering"),
-    "background": ("quiet", "noisy"),
-    "room": ("dry", "echoey"),
-}
-_MOODS = {  # the emotions EARS' speakers were asked for (as its files spell them), coarsely
-    "cheerful": "adoration amazement amusement cuteness desire extasy interest pride",
-    "calm": "contentment relief serenity",
-    "upset": "anger disgust distress fear pain",
-    "sad": "sadness disappointment guilt embarassment",
-    "neutral": "neutral",
-}
-_MOOD = {emotion: mood for mood, emotions in _MOODS.items() for emotion in emotions.split()}
 
 _FIELDS = {"dialect_region": "dialect", "race": "ethnicity"}  # TEARS field -> attribute
 _VALUES = {
@@ -98,48 +78,6 @@ def normalize_labels(meta: dict) -> dict[str, str]:
         if name in ATTRIBUTES and value not in _MISSING:
             value = _VALUES.get(value, value)
             labels[name] = value.lower() if name == "native_language" else value
-    return labels
-
-
-def join(attribute: str, low: str, high: str) -> str | None:
-    """The class that spans the neighbouring classes `low` and `high` of a `RANGED` attribute
-    ("26-35" and "36-45": "26-45"), or None where a class has no two bounds ("< 5'")."""
-    sep = RANGED[attribute]
-    if sep not in low or sep not in high:
-        return None
-    return low.split(sep)[0] + sep + high.split(sep, 1)[1]
-
-
-def joined(attribute: str) -> dict[str, tuple[str, str]]:
-    """Every joined class of `attribute` (`RANGED` ones; else none), with the two it spans."""
-    values = ATTRIBUTES[attribute] if attribute in RANGED else ()
-    pairs = {join(attribute, a, b): (a, b) for a, b in zip(values[:-1], values[1:], strict=True)}
-    return {k: v for k, v in pairs.items() if k is not None}
-
-
-def covers(attribute: str, said: str | None, value: str) -> bool:
-    """Whether the class `said` (possibly a joined one) includes `value`."""
-    return said == value or value in joined(attribute).get(said, ())
-
-
-def state_labels(record: dict, plan: dict | None = None) -> dict[str, str]:
-    """The `STATE` labels that are known for a clip (`record`) and, given the conversation's
-    `plan`, for its channel. EARS names the emotion or style its speakers were asked for in the
-    file name; TIMIT is read speech; VoxCeleb2's interviews carry no such label."""
-    labels = {}
-    if record["corpus"] == "ears":
-        stem = Path(record["clip"]).stem
-        emotion = re.match(r"emo_([a-z]+)_", stem)
-        if emotion and emotion[1] in _MOOD:
-            labels["mood"] = _MOOD[emotion[1]]
-        elif re.search(r"_regular|freeform_speech", stem):
-            labels["mood"] = "neutral"
-        labels["manner"] = "whispering" if "whisper" in stem else "normal"
-    elif record["corpus"] == "timit":
-        labels |= {"mood": "neutral", "manner": "normal"}
-    if plan is not None:
-        labels["background"] = "noisy" if plan.get("noise") and plan["noise"]["snr"] < 20 else "quiet"
-        labels["room"] = "echoey" if (plan.get("rt60") or 0) >= 0.4 else "dry"
     return labels
 
 

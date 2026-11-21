@@ -19,8 +19,8 @@ input summarizes *who* is speaking. `SpeakerEmbedding` adds that summary:
 Causality: step `t` reads the input row of step `t - 1`, which holds the acoustic codebooks of
 frame `t - 2` (delay 1), so the embedding of step `t` sees the complete frames up to
 `t - 1 - max_delay`; steps before the first complete dialogue frame read a learned empty input.
-The prompt gets no embedding: the encoder starts with the dialogue (the first frame the loss mask
-trains on), in training and when streaming alike.
+The prompt gets no embedding: the encoder starts with the dialogue (the frame after the system
+prompt), in training and when streaming alike.
 """
 
 from __future__ import annotations
@@ -63,23 +63,11 @@ class ProxyLoss:
     identity: Tensor  # mean cosine similarity to the x-vector
 
 
-def dialogue_start(loss_mask: Tensor | None, batch_size: int, device=None) -> Tensor:
-    """`[B]` first frame the loss mask trains on (the end of the system prompt)."""
-    if loss_mask is None:
-        return torch.zeros(batch_size, dtype=torch.long, device=device)
-    mask = loss_mask if loss_mask.dim() == 2 else loss_mask.any(1)
-    return mask.long().argmax(1)
-
-
-def scored_steps(frames: Tensor, offset: Tensor, prompt: Tensor | None = None) -> Tensor:
-    """`[B, T]` dialogue steps from `offset[B]` frames after the dialogue start on, where the
-    proxy losses apply (the encoder has heard some of the user by then). `frames[B, T]` is True
-    on the frames to consider: the loss mask, or with `prompt[B]` (the frames before each
-    dialogue; default: up to the first True) simply every real frame, so that frames the LM
-    loss leaves out still count."""
+def scored_steps(frames: Tensor, start: Tensor) -> Tensor:
+    """`[B, T]`: the real frames (`frames[B, T]` True) from frame `start[B]` on, where the proxy
+    losses apply (the encoder has heard some of the user by then)."""
     t = torch.arange(frames.shape[-1], device=frames.device)
-    start = dialogue_start(frames, frames.shape[0]) if prompt is None else prompt
-    return frames.bool() & (t >= (start + offset.to(start.device))[:, None])
+    return frames.bool() & (t >= start.to(frames.device)[:, None])
 
 
 class SpeakerEmbedding(nn.Module):
