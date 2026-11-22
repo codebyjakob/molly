@@ -99,6 +99,27 @@ def speaker_targets(args) -> None:
     build_targets(args.data, args.root, args.device, args.max_clips)
 
 
+def speaker_audio(args) -> None:
+    from .speaker.user_audio import write_user_audio
+
+    write_user_audio(args.data, args.root, args.device)
+
+
+def speaker_embed(args) -> None:
+    from .speaker.embed import write_embeddings
+
+    write_embeddings(args.data, args.speaker, args.device, args.batch_size)
+
+
+def speaker_probe(args) -> None:
+    from .speaker.probe import print_report, probe
+
+    report = probe(args.data, args.speaker, tuple(float(s) for s in args.heard.split(",")))
+    print_report(report)
+    if args.out:
+        Path(args.out).write_text(json.dumps(report, indent=1))
+
+
 def speaker_repair(args) -> None:
     from .speaker.repair import repair
 
@@ -252,12 +273,29 @@ def main() -> None:
     q = speaker.add_parser("build", help="profiles, questions, TTS, simulated dialogues -> token datasets")
     _add_dataclass_args(q, BuildConfig)
     q.set_defaults(fn=speaker_build)
-    q = speaker.add_parser("targets", help="proxy targets of the speaker embedding (`train --speaker-dim`)")
+    q = speaker.add_parser("targets", help="proxy targets of the speaker embedding (`train --speaker`)")
     q.add_argument("--data", required=True, help="`molly speaker build` directory")
     q.add_argument("--root", required=True, help="TEARS corpora directory")
     q.add_argument("--max-clips", type=int, default=20, help="clips per speaker in the x-vector mean")
     q.add_argument("--device", default="cuda")
     q.set_defaults(fn=speaker_targets)
+    q = speaker.add_parser("audio", help="the user's 16 kHz audio of every example, rebuilt, checked on its codes")
+    q.add_argument("--data", required=True, help="`molly speaker build` directory")
+    q.add_argument("--root", required=True, help="TEARS corpora directory")
+    q.add_argument("--device", default="cuda")
+    q.set_defaults(fn=speaker_audio)
+    q = speaker.add_parser("embed", help="a frozen speaker encoder's embeddings of every example (`train --speaker`)")
+    q.add_argument("--data", required=True, help="`molly speaker build` directory, or one token dataset")
+    q.add_argument("--speaker", required=True, help="encoder spec, e.g. wavlm or wavlm:stride=12,window=125")
+    q.add_argument("--batch-size", type=int, default=8, help="conversations per encoder pass")
+    q.add_argument("--device", default="cuda")
+    q.set_defaults(fn=speaker_embed)
+    q = speaker.add_parser("probe", help="linear probes of frozen speaker encoders: attributes and identity")
+    q.add_argument("--data", required=True, help="`molly speaker build` directory, embedded by every encoder")
+    q.add_argument("--speaker", required=True, action="append", help="encoder spec (repeat to compare)")
+    q.add_argument("--heard", default="1,3,10", help="seconds of the user's speech heard, comma-separated")
+    q.add_argument("--out", help="JSON report")
+    q.set_defaults(fn=speaker_probe)
     q = speaker.add_parser("repair", help="fix the token datasets of a build made by an older simulator")
     q.add_argument("--data", required=True, help="the `molly speaker build` directory to repair")
     q.add_argument("--out", required=True, help="the repaired build (shares all but the tokens with --data)")

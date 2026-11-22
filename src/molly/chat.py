@@ -77,8 +77,8 @@ class DuplexChat:
     @torch.no_grad()
     def feed(self, pcm: Tensor | np.ndarray) -> tuple[Tensor | None, list[str] | None]:
         """One 80 ms frame of user audio `[B, 1920]` -> (agent audio `[B, 1920]`, text pieces)."""
-        pcm = torch.as_tensor(pcm, dtype=torch.float32).to(self.device, non_blocking=True)
-        out = self.generator.step(self.mimi.encode_frame(pcm.view(self.batch_size, 1, FRAME_SIZE)))
+        frame = torch.as_tensor(pcm, dtype=torch.float32).to(self.device, non_blocking=True)
+        out = self.generator.step(self.mimi.encode_frame(frame.view(self.batch_size, 1, FRAME_SIZE)), user_pcm=pcm)
         if out is None:
             return None, None
         wav = self.mimi.decode_frame(out.audio)[:, 0]
@@ -98,9 +98,8 @@ class DuplexChat:
             user_wav = load_audio(user_wav)
         n = len(user_wav)
         frames = -(-n // FRAME_SIZE) + self.generator.M  # extra frames flush the acoustic delay
-        padded = torch.zeros(frames, FRAME_SIZE)
+        padded = torch.zeros(frames, FRAME_SIZE)  # (on the host: a speaker embedding may read it there)
         padded.view(-1)[:n] = torch.from_numpy(user_wav)
-        padded = padded.to(self.device)
         audio, text = [], []
         for f in range(frames):
             wav, pieces = self.feed(padded[f : f + 1])

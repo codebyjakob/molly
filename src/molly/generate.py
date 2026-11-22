@@ -18,14 +18,16 @@ forced (`TEXT_FORCE`), or `TEXT_SPEAK`: the model decides *when* to speak (it sa
 or a word token as usual) and the caller decides *what*: a sampled word token is replaced by the
 given one. That lets the model narrate a script at its own pace (`molly.simulate`).
 
-A model with a speaker embedding (`molly.speaker_embedding`) streams it in the same graph: each
-dialogue step feeds the newest complete user frame to its encoder, which keeps its own KV cache.
+A model with a speaker embedding (`molly.speaker_embedding`) streams it eagerly, before each graph
+replay: every step gives it the user's frame (codes, and the PCM for an encoder that reads audio),
+and the graph reads the embedding it returns from a static buffer.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 
+import numpy as np
 import torch
 from torch import Tensor
 
@@ -104,7 +106,7 @@ class DuplexGenerator:
         with torch.no_grad():
             self.cache = lm.init_cache(batch_size, self.capacity)
             self.depth_cache = lm.depth.init_cache(batch_size, G - 1)
-            self.speaker_cache = None if lm.speaker is None else lm.speaker.init_cache(batch_size, self.capacity)
+        self.speaker_state = None  # (`reset`)
         long = {"dtype": torch.long, "device": dev}
         self.window = torch.zeros(batch_size, K, self.W, **long)
         self.forced = torch.zeros(batch_size, K, self.W, dtype=torch.bool, device=dev)
@@ -119,10 +121,6 @@ class DuplexGenerator:
         self._text_idx = landing(range(1))
         # Emitted frame n - M: stream s sits in column 1 + d_s.
         self._emit_idx = torch.arange(G, **long) * self.W + 1 + delays[:G]
-        # The newest complete user frame, n - 1 - M, sits in column d_s (the speaker encoder's input).
-        self._speaker_streams = torch.tensor(list(cfg.user_streams), **long)
-        self._speaker_cols = delays[self._speaker_streams]
-        self._speaker_active = torch.zeros((), dtype=torch.bool, device=dev)
         # Static step inputs / outputs (the CUDA graph reads and writes exactly these).
         self._silence = torch.tensor(SILENCE_TOKENS, **long).expand(batch_size, -1)
         self._user = self._silence.clone()
@@ -131,6 +129,7 @@ class DuplexGenerator:
         self._text_mode = torch.zeros(batch_size, 1, **long)
         self._force_agent = torch.zeros(batch_size, 1, dtype=torch.bool, device=dev)
         self._out = torch.zeros(batch_size, G, **long)
+        self._speaker = None if lm.speaker is None else torch.zeros(batch_size, 1, lm.speaker.encoder.dim, device=dev)
 
         self.step_idx = 0
         self.prompt_frames = 0
@@ -138,18 +137,17 @@ class DuplexGenerator:
         self.reset()
         if (dev.type == "cuda") if cuda_graph is None else cuda_graph:
             self._user.copy_(lm.initial[cfg.user_streams.start :])  # valid tokens for the warm-up runs
-            caches = [c for c in (self.cache, self.speaker_cache) if c is not None]
-            state = [self.window, self.forced, *(t for c in caches for t in (c.pos, c.offset))]
+            state = [self.window, self.forced, self.cache.pos, self.cache.offset]
             # (the KV slots written while capturing are invisible once the positions are restored)
             self._graph, _ = capture(self._step, state)
 
     # ------------------------------------------------------------------------------ lifecycle
     @torch.no_grad()
     def reset(self) -> None:
-        """Start a new conversation (keeps allocations, so a captured graph stays valid)."""
+        """Start a new conversation (keeps the graph's allocations, so a captured graph stays valid)."""
         self.cache.reset()
-        if self.speaker_cache is not None:
-            self.speaker_cache.reset()
+        if self.lm.speaker is not None:
+            self.speaker_state = self.lm.speaker.init_state(self.batch_size, self.capacity)
         K, M = self.cfg.num_streams, self.M
         self.window.copy_(self.lm.initial.view(1, K, 1).expand_as(self.window))
         self.forced.zero_()
@@ -212,12 +210,19 @@ class DuplexGenerator:
         text: Tensor | None = None,
         agent_codes: Tensor | None = None,
         text_mode: Tensor | None = None,
+        user_pcm: np.ndarray | Tensor | None = None,
     ) -> StepOutput | None:
         """Consume user frame `n` (`[B, 8]`, None = silence) and return agent frame `n - max_delay`
         (None while that frame is still part of the prompt). `text` / `agent_codes` optionally
         force the agent side of frame `n` (teacher forcing, scripted text); `text_mode[B]`
-        (`TEXT_FREE` / `TEXT_FORCE` / `TEXT_SPEAK`, default: force every row) applies `text` per row."""
+        (`TEXT_FREE` / `TEXT_FORCE` / `TEXT_SPEAK`, default: force every row) applies `text` per row.
+        `user_pcm[B, 1920]`, the 24 kHz audio of the user frame, feeds a speaker embedding that
+        reads audio (it needs it whenever `user_codes` is given)."""
         self._user.copy_(self._silence if user_codes is None else user_codes)
+        if self.speaker_state is not None:
+            if user_pcm is None and user_codes is not None and self.lm.speaker.encoder.reads == "audio":
+                raise ValueError("this model's speaker embedding reads audio: pass the user's PCM")
+            self._speaker.copy_(self.lm.speaker.step(self._user, user_pcm, self.speaker_state))
         if text is not None:
             self._text.copy_(text.view(-1, 1))
         if text_mode is None:
@@ -227,7 +232,6 @@ class DuplexGenerator:
         self._force_agent.fill_(agent_codes is not None)
         if agent_codes is not None:
             self._agent.copy_(agent_codes)
-        self._speaker_active.fill_(self.step_idx - 1 - self.M >= self.prompt_frames)
         if self._graph is None:
             self._step()
         else:
@@ -270,11 +274,7 @@ class DuplexGenerator:
         """The generated streams `[B, G]` of the next row from the row before it, `in_row[B, K]`:
         sampled, except where `target_forced[B, G]` keeps the given `target`."""
         lm, s, G = self.lm, self.sampling, self.G
-        speaker = None
-        if self.speaker_cache is not None:
-            frame = self.window[:, self._speaker_streams, self._speaker_cols]
-            speaker = lm.speaker.step(frame, self._speaker_active, self.speaker_cache)
-        h = lm.temporal_step(in_row[:, None], self.cache, speaker=speaker)[:, 0]
+        h = lm.temporal_step(in_row[:, None], self.cache, speaker=self._speaker)[:, 0]
         tok = sample(lm.text_head(h), s.text_temperature, s.text_top_k)
         speak = (self._text_mode[:, 0] == TEXT_SPEAK) & (tok != TEXT_PAD) & (tok != TEXT_EPAD)
         tok = torch.where(speak, self._text[:, 0], tok)

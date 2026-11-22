@@ -51,6 +51,7 @@ from .lora import lora_disabled, lora_layers
 from .loss import duplex_loss
 from .prompts import DEFAULT_ROLE, build_system_prompt, wrap_system_tags
 from .simulate import Conversation, Simulated, Simulator, Timing, Turn
+from .speaker_encoders import WavLM
 from .tts import TTSJob, synthesize
 
 OPENAUDIOBENCH = "baichuan-inc/OpenAudioBench"
@@ -136,9 +137,9 @@ def loss_and_drift(lm: DuplexLM, data, batches: int = 64, seq_len: int = 1024, s
     drift = bool(lora_layers(lm))
     semantic_head = lambda h: lm.depth.heads(h[None])[0]  # depth step 0
     for _ in range(batches):
-        batch = data.sample(1, seq_len, rng).to(lm.device)
+        batch = data.sample(1, seq_len, rng, None if lm.speaker is None else lm.speaker.source).to(lm.device)
         with torch.autocast(lm.device.type, torch.bfloat16):
-            tuned = lm(batch.codes, batch.loss_mask, steps, batch.prompt)
+            tuned = lm(batch.codes, batch.loss_mask, steps, batch.prompt, batch.speaker)
             loss = duplex_loss(lm, tuned)
             for name in ("text", "agent_semantic", "agent_acoustic"):
                 sums[name] += getattr(loss, name).item() / batches
@@ -223,24 +224,19 @@ def decode_agent(mimi, sim: Simulated) -> np.ndarray:
     return mimi.decode(codes)[0, 0].float().cpu().numpy()
 
 
-class SpeakerEncoder:
-    """WavLM x-vectors (`microsoft/wavlm-base-plus-sv`) for speaker similarity."""
+class XVectors:
+    """Unit WavLM x-vectors of whole clips (the `wavlm` speaker encoder's model), for speaker similarity."""
 
-    def __init__(self, device: str = "cuda", model: str = "microsoft/wavlm-base-plus-sv") -> None:
-        from transformers import AutoFeatureExtractor, WavLMForXVector
-
-        self.features = AutoFeatureExtractor.from_pretrained(model)
-        self.model = WavLMForXVector.from_pretrained(model).to(device).eval()
-        self.device = device
+    def __init__(self, device: str = "cuda") -> None:
+        self.wavlm, self.device = WavLM(), device
 
     @torch.no_grad()
     def __call__(self, wav16k: np.ndarray) -> torch.Tensor:
-        x = self.features(wav16k, sampling_rate=ASR_RATE, return_tensors="pt").to(self.device)
-        return torch.nn.functional.normalize(self.model(**x).embeddings[0], dim=-1).cpu()
+        return self.wavlm.embed_clips(torch.from_numpy(wav16k).float().to(self.device)[None])[0].cpu()
 
 
 def speech_quality(
-    mimi, tokenizer, sims: list[Simulated], voice_wav: np.ndarray, asr, encoder: SpeakerEncoder
+    mimi, tokenizer, sims: list[Simulated], voice_wav: np.ndarray, asr, encoder: XVectors
 ) -> tuple[dict[str, float], list[tuple[str, str]]]:
     """Scores the agent's replies of `sims` (`voice_wav`: the agent's 24 kHz voice prompt), and the
     text of each reply with what ASR heard of it, for `her_rate`."""
@@ -423,7 +419,7 @@ def evaluate(cfg: EvalConfig) -> dict:
         for name, done in sims.items():
             report[name]["duplex"] = turn_taking(done, TIMING)
     if "speech" in tasks:
-        asr, encoder = ASR(device=cfg.device), SpeakerEncoder(cfg.device)
+        asr, encoder = ASR(device=cfg.device), XVectors(cfg.device)
         voice_wav = mimi.decode(voice[None].to(mimi.device))[0, 0].float().cpu().numpy()
         heard = {}
         for name, done in sims.items():

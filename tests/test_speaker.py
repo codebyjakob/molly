@@ -9,6 +9,7 @@ builds (`molly.speaker.repair`).
 
 import json
 import tempfile
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -17,7 +18,7 @@ import torch
 from molly.config import FRAME_RATE, FRAME_SIZE, TEXT_EPAD, TEXT_PAD
 from molly.data import TokenDataset, TokenDatasetWriter, TokenMixture, _batch, off_ranges
 from molly.generate import TEXT_FORCE, TEXT_FREE, TEXT_SPEAK
-from molly.simulate import DONE, REPLY, Conversation, Timing, Turn, _Row
+from molly.simulate import DONE, REPLY, Conversation, Timing, Turn, _Row, user_channel
 from molly.speaker.evaluate import parse_templates
 from molly.speaker.profiles import ATTRIBUTES
 from molly.speaker.repair import OLD_MAX_LATENCY, OLD_TAIL, _old_gaps, repair_example
@@ -108,10 +109,10 @@ def test_batch() -> None:
         batch = _batch([(ds, i, ds.crop(i, P + 8, _At(skip))) for i in range(3)])
         assert batch.codes.shape == (3, K, P + 8) and batch.prompt.tolist() == [P] * 3
         assert torch.equal(batch.codes[2, :, P:], codes[2][:, P + skip : P + skip + 8])
-        assert batch.speaker["start"].tolist() == [P, P, P + 12 - skip]
-        assert torch.equal(batch.speaker["labels"], torch.from_numpy(targets["labels"]))
+        assert batch.targets["start"].tolist() == [P, P, P + 12 - skip]
+        assert torch.equal(batch.targets["labels"], torch.from_numpy(targets["labels"]))
         mixed = TokenMixture(f"{tmp}:1,{tmp}/plain:1").sample(4, P + 8, np.random.default_rng(0))
-        assert mixed.codes.shape == (4, K, P + 8) and mixed.speaker is None  # (not every example has targets)
+        assert mixed.codes.shape == (4, K, P + 8) and mixed.targets is None  # (not every example has targets)
 
 
 # ---------------------------------------------------------------------------------- simulation
@@ -133,14 +134,16 @@ def _speech(frames: int) -> np.ndarray:
     return np.full(frames * FRAME_SIZE, 0.1, np.float32)
 
 
-def _play(row: _Row, says=lambda: TEXT_PAD) -> list[tuple[int, int]]:
+def _play(row: _Row, says=lambda: TEXT_PAD, fed: list | None = None) -> list[tuple[int, int]]:
     """Play `row` to its end against an agent that would say `says()`, the way `DuplexGenerator.step`
     takes it: a forced token is the token; with `TEXT_SPEAK` a word becomes the given one. Returns
-    the text mode and token `next()` gave in every frame."""
+    the text mode and token `next()` gave in every frame (and appends its audio to `fed`)."""
     frames = []
     while row.phase != DONE:
         assert len(frames) < 500, "the conversation never ended"
-        _, mode, text = row.next()
+        pcm, mode, text = row.next()
+        if fed is not None:
+            fed.append(pcm)
         choice = says()
         spoken = mode == TEXT_FORCE or (mode == TEXT_SPEAK and choice not in (TEXT_PAD, TEXT_EPAD))
         row.observe(text if spoken else choice)
@@ -199,6 +202,28 @@ def test_scripted_reply_onset() -> None:
     frames = _play(eager, lambda: WORD if eager.phase == REPLY and eager.turn == 0 else TEXT_PAD)
     end = eager.marks[0][1]
     assert frames[end : end + 3] == [(TEXT_SPEAK, TEXT_EPAD), (TEXT_FORCE, WORD), (TEXT_FORCE, WORD + 1)]
+
+
+def test_user_channel() -> None:
+    """The user audio rebuilt from the recorded turns is what `_Row` fed the model, frame for frame. A
+    turn the frame limit cut off (not recorded) starts its gap, drawn from the seed, after the last reply."""
+    rng, timing = np.random.default_rng(0), replace(QUICK, gap=(1 * F, 6 * F))
+    turns = [Turn(rng.standard_normal(n * FRAME_SIZE - 7).astype(np.float32)) for n in (3, 2, 4)]
+    conv = Conversation(turns, rng.standard_normal(5 * FRAME_SIZE + 3).astype(np.float32), seed=1)
+    fed: list[np.ndarray] = []
+    row = _Row(conv, timing)
+    _play(row, fed=fed)
+    fed, recorded = np.stack(fed), [tuple(m) for m in row.marks]
+    assert len(recorded) == 3 and len(set(row.gaps)) > 1
+    assert np.array_equal(user_channel(conv, recorded, len(fed), timing), fed)
+    cut = recorded[2][0] + 2  # two frames into the last turn
+    assert np.array_equal(user_channel(conv, recorded[:2], cut, timing), fed[:cut])
+    try:  # the recording of another conversation
+        user_channel(Conversation(turns[::-1], seed=1), recorded, len(fed), timing)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("turns of other lengths went unnoticed")
 
 
 # ---------------------------------------------------------------------------------- evaluation

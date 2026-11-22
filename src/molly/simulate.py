@@ -88,6 +88,32 @@ def _frames(seconds: float) -> int:
 GAP, USER, REPLY, TAIL, DONE = range(5)
 
 
+def _noise(background: np.ndarray, start: int, end: int) -> np.ndarray:
+    """The looped background under frames `start..end-1`, `[end - start, FRAME_SIZE]`."""
+    return background.take(np.arange(start * FRAME_SIZE, end * FRAME_SIZE), mode="wrap").reshape(-1, FRAME_SIZE)
+
+
+def user_channel(conv: Conversation, turns: list, frames: int, timing: Timing = Timing()) -> np.ndarray:
+    """The user audio `[frames, FRAME_SIZE]` that the first `frames` frames of a simulated
+    conversation fed the model, rebuilt from the turns it recorded (`Simulated.turns`) with
+    `_Row`'s own placement, without the model. A turn the frame limit cut off is not recorded: it
+    starts its gap after the last recorded reply."""
+    row = _Row(conv, timing)
+    starts = [s for s, _, _ in turns]
+    for (s, e, _), audio in zip(turns, row.audio, strict=False):
+        if e - s != len(audio):
+            raise ValueError(f"a turn of {len(audio)} frames was recorded as {e - s}: not this conversation")
+    if len(turns) < len(conv.turns):
+        if not turns:
+            raise ValueError("cut off before its first turn ended: where that turn started is unknown")
+        starts.append(turns[-1][2] + row.gaps[len(turns)])
+    pcm = np.zeros((frames, FRAME_SIZE), np.float32)
+    for s, audio in zip(starts, row.audio, strict=False):
+        n = max(0, min(len(audio), frames - s))
+        pcm[s : s + n] = audio[:n]
+    return pcm if conv.background is None else pcm + _noise(conv.background, 0, frames)
+
+
 class _Row:
     """One conversation's state machine: `next()` gives frame `t`'s input, `observe()` the agent's
     text token of frame `t`."""
@@ -121,7 +147,7 @@ class _Row:
         """User audio, text mode and text token for frame `t`."""
         pcm = self.audio[self.turn][self.pos] if self.phase == USER else np.zeros(FRAME_SIZE, np.float32)
         if self.background is not None:
-            pcm = pcm + self.background.take(np.arange(self.t * FRAME_SIZE, (self.t + 1) * FRAME_SIZE), mode="wrap")
+            pcm = pcm + _noise(self.background, self.t, self.t + 1)[0]
         if self.phase == DONE:
             return pcm, TEXT_FREE, TEXT_PAD
         if self.phase == REPLY and self.script is not None:
@@ -246,7 +272,10 @@ class Simulator:
                 pcm_[b], mode_[b], text_[b] = row.next()
             codes = self.mimi.encode_frame(pcm.to(self.device, non_blocking=True))
             out = gen.step(
-                codes, text.to(self.device, non_blocking=True), text_mode=mode.to(self.device, non_blocking=True)
+                codes,
+                text.to(self.device, non_blocking=True),
+                text_mode=mode.to(self.device, non_blocking=True),
+                user_pcm=pcm_,
             )
             user.append(codes)
             if out is not None:

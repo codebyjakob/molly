@@ -65,8 +65,11 @@ molly speaker build --root ~/datasets/tears --out data/speaker        # resumabl
 molly train --data data/speaker/tokens/train/voice:0.5,data/speaker/tokens/train/normal:0.25,data/speaker/tokens/train/replay:0.25 \
     --out runs/speaker --quant --lora-rank 16 --seq-len 1024 --user-weight 0    # keeps adapter_<step>.safetensors
 molly eval --tasks loss --adapter runs/speaker/adapter_000500.safetensors --data data/speaker/tokens/dev/voice --out runs/speaker/dev500
-molly speaker targets --data data/speaker --root ~/datasets/tears      # optional: proxy targets for --speaker-dim
-molly train --data ... --out runs/speaker-emb --lora-rank 16 --user-weight 0 --speaker-dim 256   # + a speaker embedding
+molly speaker targets --data data/speaker --root ~/datasets/tears      # optional: proxy targets for --speaker
+molly speaker audio --data data/speaker --root ~/datasets/tears        # optional: the user's 16 kHz audio of every example
+molly speaker embed --data data/speaker --speaker wavlm                # a frozen speaker encoder's embeddings, once
+molly speaker probe --data data/speaker --speaker wavlm --speaker mimi-mean   # what they say about held-out speakers
+molly train --data ... --out runs/speaker-emb --lora-rank 16 --user-weight 0 --speaker wavlm   # + a speaker embedding
 molly speaker eval --data data/speaker --root ~/datasets/tears --out runs/speaker/eval   # the base model alone, before training
 molly speaker eval --data data/speaker --root ~/datasets/tears --adapter runs/speaker/adapter.safetensors --out runs/speaker/eval
 molly eval --adapter runs/speaker/adapter.safetensors --data data/speaker/tokens/dev/replay --out runs/speaker/eval \
@@ -103,14 +106,27 @@ How the data is made (`molly.speaker`):
 - **Held out for test**: the speakers, 20% of the question paraphrases, four agent voices and
   two role prompts.
 
-With `--speaker-dim`, the adapters train together with a speaker embedding (`speaker_embedding.py`).
-A 4-layer causal transformer reads the user's Mimi latents, i.e. the codec's frame vectors, looked
-up from the user codes. It sees every user frame since the dialogue began, and its output is added
-to the temporal transformer's input through a zero-initialized projection, so training starts from
-the base model. Proxy losses tie the embedding to the user's profile and identity: a linear
-classifier per label, and the cosine to the speaker's WavLM x-vector, centered over the training
-speakers. Their targets come from `molly speaker targets`. The embedding streams with its own
-KV cache, inside the same CUDA graph, and is saved with the adapter.
+With `--speaker <spec>`, the adapters train together with a speaker embedding (`speaker_embedding.py`).
+Its encoder is swappable (`speaker_encoders.py`), and everything around it is the same for every
+encoder. Step `t` of the dialogue hears the encoder's embedding of frame `t - 2`, the newest frame
+the LM's input holds completely. That embedding is standardized and added to the temporal
+transformer's input through a zero-initialized projection, so training starts from the base
+model. The encoders:
+
+- `mimi:dim=256,layers=4`: a causal transformer over the user's Mimi latents, i.e. the codec's
+  frame vectors looked up from the user codes, trained with the adapters;
+- `wavlm:stride=12,window=125`: WavLM x-vectors of the last 10 s of the user's audio, updated
+  every second (frozen);
+- `mimi-mean`: the running mean of the Mimi latents (frozen; a baseline).
+
+A frozen encoder never runs in training. `molly speaker embed` stores its embedding of every token
+row once, and `molly speaker probe` scores those embeddings with linear probes on the dev split's
+held-out speakers before any LM run. A new model is a `WindowedEncoder` subclass with `load` and
+`embed`, registered under a name. With targets from `molly speaker targets`, proxy losses tie the
+embedding to the user's profile and identity: one linear classifier per label, and the cosine to
+the speaker's WavLM x-vector, centered over the training speakers. When streaming, the encoder
+runs eagerly before each CUDA-graph step. The embedding is saved with the adapter; a frozen
+encoder is saved by its spec alone.
 
 On the RTX 3070, the TTS takes ~3 s per utterance (`--tts-workers` shards it across processes
 and GPUs). Rendering plays 2 conversations at a time (the batch fits itself to free memory), at
@@ -159,7 +175,8 @@ Training pieces compose the same way: `out = lm(codes, loss_mask)` then
 | `modules/` | `Linear` (dense / int4, per-step, LoRA), norms, FFN, embeddings, transformers + KV cache |
 | `kernels.py`, `quant.py` | int4 Triton kernels (decode GEMV, dequantize) and quantization |
 | `lora.py` | adapters, merge, save / load |
-| `speaker_embedding.py` | optional voice embedding of the user added to the temporal input, with proxy losses |
+| `speaker_embedding.py` | optional voice embedding of the user added to the temporal input: timing, injection, proxy losses |
+| `speaker_encoders.py` | its swappable encoders (Mimi transformer, WavLM, ...) and their registry |
 | `loss.py` | PersonaPlex-weighted loss with chunked, checkpointed output heads |
 | `generate.py`, `sampling.py` | streaming decoder; one CUDA graph per frame |
 | `mimi.py` | Mimi codec with static streaming state (CUDA-graphed frames) |

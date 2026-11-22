@@ -148,11 +148,9 @@ def load_lora(model: nn.Module, path: str | Path, freeze: bool = True) -> nn.Mod
     add_lora_(model, LoRAConfig(**json.loads(meta["lora_config"])), freeze=freeze)
     speaker = {k.removeprefix("speaker."): tensors.pop(k) for k in list(tensors) if k.startswith("speaker.")}
     if "speaker_config" in meta:
-        from .speaker_embedding import SpeakerEmbedding, SpeakerEmbeddingConfig
+        from .speaker_embedding import SpeakerConfig, attach_speaker_
 
-        cfg = SpeakerEmbeddingConfig(**json.loads(meta["speaker_config"]))
-        model.speaker = SpeakerEmbedding(cfg, model.cfg.temporal.dim, model.cfg.card, device=model.device)
-        model.speaker.load_state_dict(speaker)
+        attach_speaker_(model, SpeakerConfig(**json.loads(meta["speaker_config"]))).load_state_dict(speaker)
     missing = set(lora_state_dict(model)) - set(tensors)
     if missing:
         raise KeyError(f"adapter file lacks {sorted(missing)[:4]}")

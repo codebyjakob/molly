@@ -31,6 +31,7 @@ import torch
 from torch import Tensor
 
 from .config import FRAME_RATE, TEXT_EPAD, TEXT_PAD, ZERO_TOKEN
+from .speaker_embedding import SpeakerInput
 
 Word = tuple[str, float, float]  # (word, start_sec, end_sec) of the agent's speech
 
@@ -103,17 +104,19 @@ class Batch:
     codes: Tensor  # [B, K, T], padded with `ZERO_TOKEN`
     loss_mask: Tensor  # [B, T] bool
     prompt: Tensor  # [B] system-prompt frames of each example
+    speaker: SpeakerInput | None = None  # the speaker embedding's input, if asked for (`sample`)
     # The speaker embedding's proxy targets, if every example has them (`molly speaker targets`):
     # `labels[B, A]` class ids (-1 = unknown), `xvector[B, X]` and `start[B]`, the frame of the
     # crop from which the embedding is scored.
-    speaker: dict[str, Tensor] | None = None
+    targets: dict[str, Tensor] | None = None
 
     def to(self, device: str | torch.device) -> Batch:
         device = torch.device(device)
         move = lambda t: t.to(device, non_blocking=True)
         codes = self.codes.pin_memory() if device.type == "cuda" else self.codes
-        speaker = None if self.speaker is None else {k: move(v) for k, v in self.speaker.items()}
-        return Batch(move(codes), move(self.loss_mask), move(self.prompt), speaker)
+        speaker = None if self.speaker is None else self.speaker.to(device)
+        targets = None if self.targets is None else {k: move(v) for k, v in self.targets.items()}
+        return Batch(move(codes), move(self.loss_mask), move(self.prompt), speaker, targets)
 
 
 Crop = tuple["TokenDataset", int, tuple[Tensor, Tensor, int]]  # dataset, example, `TokenDataset.crop` of it
@@ -131,10 +134,13 @@ class TokenDataset:
 
     An optional `speaker.npz` next to them holds the speaker embedding's proxy targets of every
     example (`molly speaker targets`): `labels`, `xvector`, `start` and the `attributes` vocabulary.
+    An optional `user_audio.bin` + `.json` holds the user's 16 kHz audio of every token row
+    (`molly speaker audio`; `user_audio(i)`), and `speaker_emb/` the embeddings of every token row
+    by frozen speaker encoders (`molly speaker embed`). `frames` reads them all.
     """
 
     def __init__(self, path: str | Path) -> None:
-        path = Path(path)
+        self.path = path = Path(path)
         index = json.loads((path / "index.json").read_text())
         self.num_streams = index["num_streams"]
         self.examples = np.asarray(index["examples"], dtype=np.int64).reshape(-1, 3)
@@ -142,7 +148,15 @@ class TokenDataset:
         self.masks = index.get("masks") or [[] for _ in self.examples]
         self.tokens = np.memmap(path / "tokens.bin", dtype=np.int16, mode="r").reshape(-1, self.num_streams)
         targets = path / "speaker.npz"
-        self.speaker = dict(np.load(targets)) if targets.exists() else None
+        self.targets = dict(np.load(targets)) if targets.exists() else None
+        audio = path / "user_audio.json"
+        info = json.loads(audio.read_text()) if audio.exists() else None
+        self._user_audio = self.audio_agreement = None
+        if info and len(info["agreement"]) == len(self.examples):  # (not a dataset that grew since)
+            self.audio_agreement = np.asarray(info["agreement"])  # per example: see `molly.speaker.user_audio`
+            frames = np.memmap(path / "user_audio.bin", dtype=np.int16, mode="r")
+            self._user_audio = frames.reshape(len(self.tokens), info["frame_samples"])
+        self._embeddings: dict[str, np.ndarray] = {}
 
     def __len__(self) -> int:
         return len(self.examples)
@@ -154,13 +168,54 @@ class TokenDataset:
     @property
     def speaker_attributes(self) -> dict[str, list[str]] | None:
         """Label vocabulary of the speaker targets (attribute -> class names), if any."""
-        return None if self.speaker is None else json.loads(str(self.speaker["attributes"]))
+        return None if self.targets is None else json.loads(str(self.targets["attributes"]))
+
+    @property
+    def xvector_dim(self) -> int:
+        """Width of the speaker targets' x-vectors (0 without targets)."""
+        return 0 if self.targets is None else int(self.targets["xvector"].shape[-1])
+
+    def frames(self, source: str) -> np.ndarray:
+        """A per-row array `[rows, ...]` aligned with the tokens:
+
+        user_codes        the user's Mimi codes `[rows, 8]`
+        user_audio        the user's 16 kHz audio `[rows, 1280]` int16 (`molly speaker audio`)
+        speaker_emb/<n>   a frozen speaker encoder's embeddings `[rows, E]` float16 (`molly speaker embed`)
+        """
+        if source == "user_codes":
+            return self.tokens[:, 1 + (self.num_streams - 1) // 2 :]
+        if source == "user_audio":
+            if self._user_audio is None:
+                raise FileNotFoundError(f"{self.path} has no user audio: run `molly speaker audio`")
+            return self._user_audio
+        if source not in self._embeddings:
+            info = self.path / f"{source}.json"
+            meta = json.loads(info.read_text()) if info.exists() else None
+            if meta is None or meta["examples"] != len(self):  # (none, or not finished)
+                raise FileNotFoundError(f"{self.path} has no {source}: run `molly speaker embed`")
+            rows = np.memmap(self.path / f"{source}.bin", dtype=np.float16, mode="r")
+            self._embeddings[source] = rows.reshape(len(self.tokens), meta["dim"])
+        return self._embeddings[source]
+
+    def dialogue(self, i: int, source: str, frames: int | None = None) -> np.ndarray:
+        """`source` rows of example `i`'s dialogue: its first `frames` frames (None: all of them)."""
+        offset, length, prompt = (int(v) for v in self.examples[i])
+        end = offset + length if frames is None else offset + prompt + frames
+        return self.frames(source)[offset + prompt : end]
 
     def __getitem__(self, i: int) -> tuple[Tensor, Tensor]:
         """Whole example `i`: `(codes[K, T], loss_mask[T])`."""
         offset, length, _ = (int(v) for v in self.examples[i])
         codes = torch.from_numpy(self.tokens[offset : offset + length].T.astype(np.int64))
         return codes, self._mask(i, 0, length)
+
+    def user_audio(self, i: int) -> np.ndarray | None:
+        """The user's audio of example `i`, int16 `[length, 1280]` at 16 kHz: one 80 ms frame per token
+        row, silence on the prompt rows (None without `molly speaker audio`)."""
+        if self._user_audio is None:
+            return None
+        offset, length, _ = (int(v) for v in self.examples[i])
+        return self._user_audio[offset : offset + length]
 
     def _mask(self, i: int, skip: int, length: int) -> Tensor:
         """Loss mask of example `i` once `skip` dialogue frames are cut out after its prompt."""
@@ -181,11 +236,12 @@ class TokenDataset:
         rows = np.concatenate((self.tokens[offset : offset + min(prompt, length)], self.tokens[start : start + window]))
         return torch.from_numpy(rows.T.astype(np.int64)), self._mask(i, skip, len(rows)), skip
 
-    def sample(self, batch_size: int, length: int, rng: np.random.Generator) -> Batch:
+    def sample(self, batch_size: int, length: int, rng: np.random.Generator, speaker: str | None = None) -> Batch:
         """A random batch of examples cropped to `length` frames and padded with `ZERO_TOKEN` to
-        the longest of them (`T <= length`): no compute is spent on padding beyond what it needs."""
+        the longest of them (`T <= length`): no compute is spent on padding beyond what it needs.
+        `speaker`: the `frames` source the speaker embedding reads (`SpeakerEmbedding.source`)."""
         examples = (int(i) for i in rng.integers(0, len(self), batch_size))
-        return _batch([(self, i, self.crop(i, length, rng)) for i in examples])
+        return _batch([(self, i, self.crop(i, length, rng)) for i in examples], speaker)
 
 
 class TokenMixture:
@@ -209,29 +265,68 @@ class TokenMixture:
 
     @property
     def speaker_attributes(self) -> dict[str, list[str]] | None:
-        vocabularies = [d.speaker_attributes for d in self.datasets]
-        if any(v != vocabularies[0] for v in vocabularies):
-            raise ValueError("the datasets' speaker targets use different label vocabularies")
-        return vocabularies[0]
+        return self._same("speaker_attributes", "label vocabularies")
 
-    def sample(self, batch_size: int, length: int, rng: np.random.Generator) -> Batch:
+    @property
+    def xvector_dim(self) -> int:
+        return self._same("xvector_dim", "x-vector widths")
+
+    def _same(self, name: str, what: str):
+        values = [getattr(d, name) for d in self.datasets]
+        if any(v != values[0] for v in values):
+            raise ValueError(f"the datasets' speaker targets have different {what}")
+        return values[0]
+
+    def sample(self, batch_size: int, length: int, rng: np.random.Generator, speaker: str | None = None) -> Batch:
         crops = []
         for d in [self.datasets[w] for w in rng.choice(len(self.datasets), batch_size, p=self.weights)]:
             i = int(rng.integers(0, len(d)))
             crops.append((d, i, d.crop(i, length, rng)))
-        return _batch(crops)
+        return _batch(crops, speaker)
 
 
-def _batch(crops: list[Crop]) -> Batch:
+def stack_frames(rows: Sequence[np.ndarray], source: str) -> Tensor:
+    """Per-example `TokenDataset.frames` rows -> one batch `[B, N, ...]`, zero-padded at the end, as
+    the speaker embedding takes it: codes long, audio float in [-1, 1], embeddings float."""
+    out = np.zeros((len(rows), max(1, max(len(r) for r in rows)), *rows[0].shape[1:]), rows[0].dtype)
+    for b, r in enumerate(rows):
+        out[b, : len(r)] = r
+    if source == "user_codes":
+        return torch.from_numpy(out.astype(np.int64))
+    if source == "user_audio":
+        return torch.from_numpy(out.astype(np.float32) / 32767)  # (as `molly speaker audio` wrote it)
+    return torch.from_numpy(out.astype(np.float32))
+
+
+def frame_stats(data: TokenDataset | TokenMixture, source: str, start: int = 0) -> tuple[Tensor, Tensor]:
+    """Mean and standard deviation per dimension of `source` over every example's dialogue frames
+    from frame `start` on."""
+    total = square = 0.0
+    n = 0
+    for d in getattr(data, "datasets", [data]):
+        for i in range(len(d)):
+            x = d.dialogue(i, source)[start:].astype(np.float64)
+            total, square, n = total + x.sum(0), square + np.square(x).sum(0), n + len(x)
+    mean = total / n
+    return torch.from_numpy(mean).float(), torch.from_numpy(np.sqrt(np.maximum(square / n - mean**2, 0))).float()
+
+
+def _batch(crops: list[Crop], speaker: str | None = None) -> Batch:
     codes, mask = collate([(c, m) for _, _, (c, m, _) in crops])
     prompt = torch.tensor([min(int(d.examples[i, 2]), c.shape[-1]) for d, i, (c, _, _) in crops])
-    if not all(d.speaker is not None for d, _, _ in crops):
-        return Batch(codes, mask, prompt)
-    targets = lambda key, dtype: torch.from_numpy(np.stack([d.speaker[key][i] for d, i, _ in crops]).astype(dtype))
+    skips = [s for _, _, (_, _, s) in crops]
+    inputs = None
+    if speaker is not None:  # each dialogue from its first frame through the window's end
+        ends = [s + c.shape[-1] - p for (_, _, (c, _, s)), p in zip(crops, prompt.tolist(), strict=True)]
+        rows = [d.dialogue(i, speaker, end) for (d, i, _), end in zip(crops, ends, strict=True)]
+        inputs = SpeakerInput(stack_frames(rows, speaker), torch.tensor(skips))
+    if not all(d.targets is not None for d, _, _ in crops):
+        return Batch(codes, mask, prompt, inputs)
+    targets = lambda key, dtype: torch.from_numpy(np.stack([d.targets[key][i] for d, i, _ in crops]).astype(dtype))
     # (`start` counts dialogue frames of the whole example)
-    start = [max(0, int(d.speaker["start"][i]) - skip) for d, i, (_, _, skip) in crops]
-    speaker = {"labels": targets("labels", np.int64), "xvector": targets("xvector", np.float32)}
-    return Batch(codes, mask, prompt, speaker | {"start": prompt + torch.tensor(start)})
+    start = [max(0, int(d.targets["start"][i]) - s) for (d, i, _), s in zip(crops, skips, strict=True)]
+    found = {"labels": targets("labels", np.int64), "xvector": targets("xvector", np.float32)}
+    return Batch(codes, mask, prompt, inputs, found | {"start": prompt + torch.tensor(start)})
 
 
 def open_tokens(spec: str | Path) -> TokenDataset | TokenMixture:

@@ -1,58 +1,114 @@
-"""Speaker embedding: a learned voice profile of the user, added to the temporal transformer's input.
+"""Speaker embedding: a summary of the user's voice, added to the temporal transformer's input.
 
 The base model hears the user only through each frame's summed token embeddings; nothing in its
-input summarizes *who* is speaking. `SpeakerEmbedding` adds that summary:
+input summarizes *who* is speaking. `SpeakerEmbedding` adds that summary. It holds a swappable
+encoder (`molly.speaker_encoders`) and does the rest the same way for every encoder:
 
-* input: the user's Mimi latents, i.e. the codec's 512-d frame vectors (the sum of the user
-  codebooks' RVQ entries, looked up from the token grid in frozen tables: no audio needed);
-* a small causal transformer over every user frame since the dialogue began (with its own KV
-  cache when streaming) emits one embedding per step;
-* a zero-initialized projection adds the embedding to the LM's input, so the model starts out as
-  its base and the adapters learn to use it. Its output is in units of the LM's token embeddings
-  (`inject_scale`, their RMS, ~0.01), so it trains at the encoder's learning rate without
-  swamping them;
-* proxy losses tie the embedding to the speaker's voice profile and identity: one linear
-  classifier per TEARS label (gender, age, accent, ..., pitch, rate, loudness), and the cosine
-  distance to the speaker's WavLM x-vector (centered over the training speakers, so the direction
-  all speakers share does not dominate). Targets: `molly speaker targets`.
+* timing: dialogue step `t` hears the encoder's embedding of dialogue frame `t - 1 - max_delay`.
+  That is the newest frame the LM's input at step `t` holds completely: step `t` reads row
+  `t - 1`, whose acoustic codebooks are those of frame `t - 2`. Steps before that frame exists,
+  or before the encoder's `warmup`, get a learned `empty` embedding. The system prompt gets none;
+* standardization by the training data's mean and deviation per dimension, then RMSNorm. This
+  matters for frozen encoders: all speakers share a direction that would otherwise dominate;
+* a zero-initialized projection into the LM's input, in units of the LM's token embeddings
+  (`inject_scale`, their RMS, ~0.01). Training thus starts from the base model, and the
+  embedding trains at its own learning rate without swamping the tokens;
+* optional proxy losses that tie the embedding to the user's labels and identity: one linear
+  classifier per TEARS attribute, and the cosine to the speaker's x-vector (`molly speaker targets`).
+  On a frozen encoder they train only themselves, i.e. a running linear probe of what it encodes;
+* streaming (`init_state`, `step`), eagerly, outside the generator's CUDA graph.
 
-Causality: step `t` reads the input row of step `t - 1`, which holds the acoustic codebooks of
-frame `t - 2` (delay 1), so the embedding of step `t` sees the complete frames up to
-`t - 1 - max_delay`; steps before the first complete dialogue frame read a learned empty input.
-The prompt gets no embedding: the encoder starts with the dialogue (the frame after the system
-prompt), in training and when streaming alike.
+In teacher-forced passes a trainable encoder runs on its input (the user's codes or audio); a
+frozen one's embeddings come precomputed from its cache (`molly speaker embed`). `source` names
+what a batch must carry (`molly.data.TokenDataset.frames`).
+
+A spec names the encoder and its options, e.g. `mimi:dim=256,layers=4` or `wavlm:stride=12`.
 """
 
 from __future__ import annotations
 
+import inspect
+import json
+import re
+from collections import deque
 from dataclasses import dataclass, field
+from typing import Any
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
-from .config import TransformerConfig
+from .audio import StreamResampler
+from .config import FRAME_SIZE
 from .modules.layers import RMSNorm
 from .modules.linear import Linear
-from .modules.transformer import KVCache, Transformer
-
-MIMI_DIM = 512
+from .speaker_encoders import ENCODERS, RATE, SpeakerEncoder
 
 
+# ------------------------------------------------------------------------------------- config
 @dataclass(frozen=True)
-class SpeakerEmbeddingConfig:
-    dim: int = 256
-    num_layers: int = 4
-    context: int = 3000  # user frames the encoder attends to (the LM's own context)
-    codebooks: int = 8  # user codebooks read
-    attributes: dict[str, list[str]] = field(default_factory=dict)  # classifier labels per attribute
-    xvector_dim: int = 512
+class SpeakerConfig:
+    encoder: str  # a name in `ENCODERS`
+    options: dict[str, Any] = field(default_factory=dict)  # its constructor's arguments, all of them
+    attributes: dict[str, list[str]] = field(default_factory=dict)  # proxy classifiers: classes per attribute
+    xvector_dim: int = 0  # width of the identity head (0: none)
 
-    def transformer(self) -> TransformerConfig:
-        return TransformerConfig(
-            dim=self.dim, num_heads=self.dim // 64, num_layers=self.num_layers, ffn_hidden=self.dim * 11 // 4,
-            norm_eps=1e-5, context=self.context,
-        )  # fmt: skip
+    @classmethod
+    def parse(cls, spec: str, **kwargs) -> SpeakerConfig:
+        """`name` or `name:key=value,...` (values are JSON where they parse, strings otherwise);
+        the options it leaves out take the encoder's defaults."""
+        name, _, rest = spec.partition(":")
+        if name not in ENCODERS:
+            raise ValueError(f"unknown speaker encoder {name!r} (known: {', '.join(sorted(ENCODERS))})")
+        given = dict(item.split("=", 1) for item in rest.split(",") if item)
+        params = inspect.signature(ENCODERS[name]).parameters
+        if unknown := set(given) - set(params):
+            raise ValueError(f"{name} has no option {', '.join(sorted(unknown))} (it has: {', '.join(params)})")
+        if missing := [k for k, p in params.items() if k not in given and p.default is p.empty]:
+            raise ValueError(f"{name} needs {', '.join(missing)}")
+        options = {k: _value(given[k]) if k in given else p.default for k, p in params.items()}
+        return cls(name, options, **kwargs)
+
+    @property
+    def spec(self) -> str:
+        """The canonical spec: every option, in order, e.g. `wavlm:stride=12,window=125`."""
+        options = ",".join(f"{k}={v if isinstance(v, str) else json.dumps(v)}" for k, v in sorted(self.options.items()))
+        return f"{self.encoder}:{options}" if options else self.encoder
+
+    @property
+    def name(self) -> str:
+        """The spec as a file name (of the encoder's cache)."""
+        return re.sub(r"[^\w.=-]+", "_", self.spec)
+
+
+def _value(text: str) -> Any:
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        return text
+
+
+@dataclass
+class SpeakerInput:
+    """A teacher-forced batch's input to the speaker embedding (`molly.data.Batch.speaker`)."""
+
+    # [B, N, ...] per dialogue frame from the first: what the encoder reads, or a frozen one's embeddings
+    frames: Tensor
+    skip: Tensor  # [B] dialogue frames the batch's window leaves out after the prompt
+
+    def to(self, device: torch.device) -> SpeakerInput:
+        return SpeakerInput(self.frames.to(device, non_blocking=True), self.skip.to(device, non_blocking=True))
+
+
+@dataclass
+class SpeakerStream:
+    """Streaming state of a `SpeakerEmbedding`."""
+
+    encoder: Any  # the encoder's own state
+    unheard: deque[Tensor]  # the newest `lag` embeddings, which no step may hear yet
+    resampler: StreamResampler | None  # 24 kHz -> 16 kHz, for an encoder that reads audio
+    frames: int = 0  # dialogue frames given so far
 
 
 @dataclass
@@ -70,72 +126,80 @@ def scored_steps(frames: Tensor, start: Tensor) -> Tensor:
     return frames.bool() & (t >= start.to(frames.device)[:, None])
 
 
+# ---------------------------------------------------------------------------------- embedding
 class SpeakerEmbedding(nn.Module):
-    def __init__(self, cfg: SpeakerEmbeddingConfig, lm_dim: int, card: int = 2048, device=None) -> None:
+    def __init__(self, cfg: SpeakerConfig, lm_dim: int, lag: int, device=None) -> None:
+        """`lag`: how many frames behind its dialogue step a step hears (`1 + max_delay`)."""
         super().__init__()
-        self.cfg, self.card = cfg, card
+        self.cfg, self.lag = cfg, lag
+        self.encoder: SpeakerEncoder = ENCODERS[cfg.encoder](**cfg.options).to(device)
+        dim = self.encoder.dim
         kw = {"device": device, "dtype": torch.float32}  # small: float32 weights, autocast computes
-        # Mimi latent of every code of every codebook (`load_mimi_`).
-        self.register_buffer("latent_table", torch.zeros(cfg.codebooks * card, MIMI_DIM, **kw))
-        self.in_norm = RMSNorm(MIMI_DIM, 1e-5, **kw)
-        self.in_proj = Linear(MIMI_DIM, cfg.dim, **kw)
-        self.empty = nn.Parameter(torch.randn(cfg.dim, **kw) * 0.5)  # ~ a real input (not 0: RMSNorm)
-        self.transformer = Transformer(cfg.transformer(), **kw)
-        self.out_norm = RMSNorm(cfg.dim, 1e-5, **kw)
-        self.inject = Linear(cfg.dim, lm_dim, **kw)
+        self.register_buffer("mean", torch.zeros(dim, **kw))
+        self.register_buffer("std", torch.ones(dim, **kw))
+        self.norm = RMSNorm(dim, 1e-5, **kw)
+        self.empty = nn.Parameter(torch.randn(dim, **kw))  # nothing heard yet (unit RMS, like a normed embedding)
+        self.inject = Linear(dim, lm_dim, **kw)
         nn.init.zeros_(self.inject.weight)
         self.register_buffer("inject_scale", torch.ones((), **kw))  # the LM's token-embedding RMS
-        self.heads = nn.ModuleDict({a: Linear(cfg.dim, len(v), **kw) for a, v in cfg.attributes.items()})
-        self.identity = Linear(cfg.dim, cfg.xvector_dim, **kw)
+        self.heads = nn.ModuleDict({a: Linear(dim, len(v), **kw) for a, v in cfg.attributes.items()})
+        self.identity = Linear(dim, cfg.xvector_dim, **kw) if cfg.xvector_dim else None
+
+    @property
+    def source(self) -> str:
+        """What a teacher-forced batch must carry (`molly.data.TokenDataset.frames`)."""
+        return f"user_{self.encoder.reads}" if self.encoder.trainable else f"speaker_emb/{self.cfg.name}"
+
+    @property
+    def has_proxy(self) -> bool:
+        return bool(self.heads) or self.identity is not None
 
     @torch.no_grad()
-    def load_mimi_(self, mimi) -> SpeakerEmbedding:
-        """Fill the latent tables from Mimi's quantizer: `sum_k table_k[code_k]` is exactly
-        `mimi.quantizer.decode(codes)`, since the RVQ sum and its output projection are linear."""
-        q = mimi.quantizer
-        first = q.first.output_proj(q.first.codebooks[0].float())
-        rest = [q.rest.output_proj(cb.float()) for cb in q.rest.codebooks[: self.cfg.codebooks - 1]]
-        self.latent_table.copy_(torch.cat((first, *rest)))
-        return self
+    def standardize_(self, mean: Tensor, std: Tensor) -> None:
+        self.mean.copy_(mean)
+        self.std.copy_(std.clamp(min=1e-6))
+
+    def _normed(self, e: Tensor) -> Tensor:
+        return self.norm((e.float() - self.mean) / self.std)
 
     def project(self, embedding: Tensor) -> Tensor:
         """Speaker embedding `[..., dim]` -> its addition to the LM's input `[..., lm_dim]`."""
         return self.inject(embedding) * self.inject_scale
 
-    def latents(self, codes: Tensor) -> Tensor:
-        """User codes `[B, 8, T]` -> Mimi latents `[B, T, 512]`."""
-        offsets = torch.arange(self.cfg.codebooks, device=codes.device)[:, None] * self.card
-        return F.embedding(codes.clamp(0, self.card - 1) + offsets, self.latent_table).sum(1)
-
-    def _inputs(self, codes: Tensor, valid: Tensor) -> Tensor:
-        """Encoder inputs `[B, T, dim]` of user codes `[B, 8, T]`: the empty input where not
-        `valid` or where a code is not a real one (`ZERO_TOKEN`, the initial token)."""
-        valid = valid & ((codes >= 0) & (codes < self.card)).all(1)
-        x = self.in_proj(self.in_norm(self.latents(codes)))
-        return torch.where(valid[..., None], x, self.empty.to(x.dtype))
-
-    def forward(self, user: Tensor, start: Tensor, delay: int) -> Tensor:
-        """Teacher-forced embeddings `[B, T, dim]` per step, from aligned user codes `user[B, 8, T]`
-        whose dialogue starts at frame `start[B]` (zero on the prompt steps)."""
-        B, _, T = user.shape
-        j = torch.arange(T, device=user.device)
-        frame = start[:, None] + j - 1 - delay  # the frame encoder position j reads
-        codes = user.gather(2, frame.clamp(0, T - 1)[:, None].expand_as(user))
-        valid = (frame >= start[:, None]) & (frame < T)
-        h = self.out_norm(self.transformer(self._inputs(codes, valid)))
-        pos = j - start[:, None]  # step t <- encoder position t - start
-        e = h.gather(1, pos.clamp(min=0)[..., None].expand_as(h))
-        return e * (pos >= 0)[..., None].to(e.dtype)
+    def forward(self, x: SpeakerInput, prompt: Tensor, steps: int) -> Tensor:
+        """Teacher-forced embeddings `[B, steps, dim]` of a batch whose rows start their dialogue
+        at step `prompt[B]` (zero on the prompt steps)."""
+        e = self._normed(self.encoder(x.frames) if self.encoder.trainable else x.frames)
+        t = torch.arange(steps, device=e.device)
+        frame = x.skip[:, None] + t - prompt[:, None] - self.lag  # the dialogue frame step t hears
+        heard = e.gather(1, frame.clamp(0, e.shape[1] - 1)[..., None].expand(-1, -1, e.shape[-1]))
+        out = torch.where((frame >= self.encoder.warmup)[..., None], heard, self.empty)
+        return out * (t >= prompt[:, None])[..., None]
 
     # -- streaming ----------------------------------------------------------------------------
-    def init_cache(self, batch_size: int, capacity: int | None = None) -> KVCache:
-        return self.transformer.init_cache(batch_size, capacity)
+    def init_state(self, batch_size: int, capacity: int) -> SpeakerStream:
+        """A fresh conversation's state, for at most `capacity` dialogue frames."""
+        device = self.empty.device
+        resampler = StreamResampler(batch_size, FRAME_SIZE, out_rate=RATE) if self.encoder.reads == "audio" else None
+        return SpeakerStream(self.encoder.init_state(batch_size, capacity, device), deque(), resampler)
 
-    def step(self, frame: Tensor, active: Tensor, cache: KVCache) -> Tensor:
-        """Stream one complete user frame `[B, 8]` -> `[B, 1, dim]`; `active` (a bool scalar)
-        is False on the first dialogue steps, before any dialogue frame is complete."""
-        valid = active.expand(frame.shape[0], 1)
-        return self.out_norm(self.transformer.step(self._inputs(frame[:, :, None], valid), cache))
+    def step(self, codes: Tensor, pcm: np.ndarray | Tensor | None, state: SpeakerStream) -> Tensor:
+        """The embedding `[B, 1, dim]` for the LM step that consumes the next dialogue frame, from
+        that frame's user `codes[B, 8]` and, for an encoder that reads audio, its 24 kHz `pcm[B, 1920]`
+        (what Mimi encoded; None: silence)."""
+        B = codes.shape[0]
+        if self.encoder.reads == "codes":
+            frame = codes
+        else:
+            pcm = np.zeros((B, FRAME_SIZE), np.float32) if pcm is None else pcm
+            frame = torch.from_numpy(state.resampler(pcm)).to(self.empty.device)
+        state.unheard.append(self.encoder.step(frame, state.encoder))
+        heard = state.frames - self.lag  # the dialogue frame this step hears
+        state.frames += 1
+        e = state.unheard.popleft() if heard >= 0 else None
+        if heard < self.encoder.warmup:
+            return self.empty.expand(B, 1, -1)
+        return self._normed(e)[:, None]
 
     # -- proxy losses -------------------------------------------------------------------------
     def proxy_loss(
@@ -145,6 +209,7 @@ class SpeakerEmbedding(nn.Module):
         in `cfg.attributes` order, -1 = unknown) and centered unit `xvector[B, X]` (zero = unknown).
         Each attribute's cross-entropy is averaged over its known steps, then over the attributes."""
         e, w = embedding.float(), steps.float()
+        zero = e.new_zeros(())
         ce, acc, present = [], [], []
         for a, head in enumerate(self.heads.values()):
             logits = head(e).float()
@@ -155,15 +220,24 @@ class SpeakerEmbedding(nn.Module):
             ce.append((loss.view_as(m) * m).sum() / n.clamp(min=1))
             acc.append(((logits.argmax(-1) == y) * m).sum() / n.clamp(min=1))
             present.append(n > 0)
-        present = torch.stack(present).float()
-        attributes = (torch.stack(ce) * present).sum() / present.sum().clamp(min=1)
-        accuracy = (torch.stack(acc) * present).sum() / present.sum().clamp(min=1)
-        cos = (F.normalize(self.identity(e).float(), dim=-1) * xvector[:, None].float()).sum(-1)
-        m = w * (xvector.norm(dim=-1) > 0)[:, None]
-        identity = (cos * m).sum() / m.sum().clamp(min=1)
-        return ProxyLoss(
-            loss=attributes + identity_weight * (1 - identity) * (m.sum() > 0),
-            attributes=attributes.detach(),
-            accuracy=accuracy.detach(),
-            identity=identity.detach(),
-        )
+        attributes = accuracy = identity = zero
+        if ce:
+            present = torch.stack(present).float()
+            attributes = (torch.stack(ce) * present).sum() / present.sum().clamp(min=1)
+            accuracy = (torch.stack(acc) * present).sum() / present.sum().clamp(min=1)
+        loss = attributes
+        if self.identity is not None:
+            cos = (F.normalize(self.identity(e).float(), dim=-1) * xvector[:, None].float()).sum(-1)
+            m = w * (xvector.norm(dim=-1) > 0)[:, None]
+            identity = (cos * m).sum() / m.sum().clamp(min=1)
+            loss = loss + identity_weight * (1 - identity) * (m.sum() > 0)
+        return ProxyLoss(loss, attributes.detach(), accuracy.detach(), identity.detach())
+
+
+def attach_speaker_(lm: nn.Module, cfg: SpeakerConfig) -> SpeakerEmbedding:
+    """Give the `DuplexLM` `lm` a new speaker embedding of `cfg` (on its device)."""
+    speaker = SpeakerEmbedding(cfg, lm.cfg.temporal.dim, 1 + lm.cfg.max_delay, lm.device)
+    emb = lm.embed.weight.detach()  # its RMS, in chunks (a float32 copy may not fit)
+    speaker.inject_scale.fill_((sum(c.float().square().sum() for c in emb.split(8192)) / emb.numel()).sqrt())
+    lm.speaker = speaker
+    return speaker

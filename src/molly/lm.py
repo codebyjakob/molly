@@ -19,6 +19,7 @@ the temporal transformer's input of every dialogue step.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import torch
 from torch import Tensor, nn
@@ -27,7 +28,9 @@ from .config import ZERO_TOKEN, LMConfig
 from .modules.layers import MultiEmbedding, RMSNorm
 from .modules.linear import Linear
 from .modules.transformer import DepthCache, DepthTransformer, KVCache, Transformer
-from .speaker_embedding import SpeakerEmbedding
+
+if TYPE_CHECKING:
+    from .speaker_embedding import SpeakerEmbedding, SpeakerInput
 
 
 # ------------------------------------------------------------------------------ delay patterns
@@ -130,14 +133,15 @@ class DuplexLM(nn.Module):
         loss_mask: Tensor | None = None,
         depth_steps: int | None = None,
         prompt: Tensor | None = None,
+        speaker: SpeakerInput | None = None,
     ) -> LMOutput:
         """Teacher-forced pass over aligned `codes[B, K, T]` (K = 1 + n_q, `ZERO_TOKEN` allowed).
 
         `loss_mask` (aligned, `[B, T]` or `[B, K, T]`, True = train on it) removes e.g. the
         system prompt from the loss. `depth_steps` runs only the first depth steps; use 8 to skip
         predicting the user stream (steps are causal, so the agent outputs are unchanged).
-        `prompt[B]` (the system-prompt frames of each example) is where a `speaker` embedding
-        starts listening; a model with one needs it.
+        A model with a speaker embedding needs `prompt[B]`, the system-prompt frames of each
+        example (where it starts listening), and its input `speaker` (`molly.data.Batch.speaker`).
         """
         cfg = self.cfg
         B, K, T = codes.shape
@@ -148,12 +152,12 @@ class DuplexLM(nn.Module):
         delayed = delay_codes(codes, self.delays, self.initial)  # targets of steps 0..T-1
         inputs = torch.cat((self.initial.view(1, K, 1).expand(B, K, 1), delayed[:, :, :-1]), dim=2)
         x = self.embed.summed(inputs.transpose(1, 2))
-        speaker = None
+        embedding = None
         if self.speaker is not None:
-            if prompt is None:
-                raise ValueError("a model with a speaker embedding needs the prompt lengths")
-            speaker = self.speaker(codes[:, cfg.user_streams.start :], prompt, cfg.max_delay)
-            x = x + self.speaker.project(speaker).to(x.dtype)
+            if prompt is None or speaker is None:
+                raise ValueError("a model with a speaker embedding needs the prompt lengths and its input")
+            embedding = self.speaker(speaker, prompt, T)
+            x = x + self.speaker.project(embedding).to(x.dtype)
         h = self.out_norm(self.transformer(x))
         targets = delayed.transpose(1, 2)  # [B, T, K]
         valid = self._valid_targets(codes, loss_mask)  # [B, T, K]
@@ -168,7 +172,7 @@ class DuplexLM(nn.Module):
             audio_target=step_major(targets[:, :, 1 : 1 + S]),
             text_valid=valid[:, :, 0],
             audio_valid=step_major(valid[:, :, 1 : 1 + S]),
-            speaker=speaker,
+            speaker=embedding,
         )
 
     def _valid_targets(self, codes: Tensor, loss_mask: Tensor | None) -> Tensor:

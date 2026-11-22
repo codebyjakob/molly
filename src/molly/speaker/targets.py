@@ -1,4 +1,4 @@
-"""Proxy targets of the speaker embedding (`molly speaker targets`, for `molly train --speaker-dim`).
+"""Proxy targets of the speaker embedding (`molly speaker targets`, for `molly train --speaker`).
 
 Writes `tokens/<split>/<kind>/speaker.npz` next to every token dataset of a build, one row per
 example:
@@ -41,6 +41,13 @@ def vocabulary(profiles: list[dict]) -> dict[str, list[str]]:
     return {k: list(v) if v else sorted(seen[k]) for k, v in ATTRIBUTES.items()}
 
 
+def label_ids(plan: dict, clips: dict[str, dict], vocab: dict[str, list[str]]) -> list[int]:
+    """The user's labels in the conversation of `plan` as class ids in `vocab` order (-1 = unknown):
+    its clip's profile (`clips`: profiles by clip), plus the conversation's `loudness`."""
+    known = {**clips[plan["clip"]]["labels"], "loudness": loudness_label(plan["lufs"])}
+    return [values.index(known[a]) if known.get(a) in values else -1 for a, values in vocab.items()]
+
+
 def speaker_xvectors(
     profiles: list[dict], speakers: set[str], root: str | Path, device: str = "cuda", max_clips: int = 20
 ) -> dict[str, np.ndarray]:
@@ -49,13 +56,13 @@ def speaker_xvectors(
     from tqdm import tqdm
 
     from ..audio import load_audio
-    from ..evaluate import SpeakerEncoder
+    from ..evaluate import XVectors
 
     clips = defaultdict(list)
     for r in profiles:
         if r["speaker"] in speakers:
             clips[r["speaker"]].append(r["clip"])
-    encoder = SpeakerEncoder(device)
+    encoder = XVectors(device)
     out = {}
     for s in tqdm(sorted(speakers), desc="x-vectors", unit="speaker"):
         wavs = [load_audio(clip_path(root, c), CLIP_RATE) for c in sorted(clips[s])[:max_clips]]
@@ -82,8 +89,7 @@ def build_targets(data: str | Path, root: str | Path, device: str = "cuda", max_
         labels, xvector, start = [], [], []
         for m in meta:
             plan = plans[m["id"]]
-            known = {**clips[plan["clip"]]["labels"], "loudness": loudness_label(plan["lufs"])}
-            labels.append([values.index(known[a]) if known.get(a) in values else -1 for a, values in vocab.items()])
+            labels.append(label_ids(plan, clips, vocab))
             v = xvectors[plan["speaker"]] - mean
             xvector.append(v / np.linalg.norm(v))
             user_start, user_end, _ = m["turns"][0] if m["turns"] else (0, 0, 0)
