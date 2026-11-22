@@ -121,12 +121,12 @@ model. The encoders:
 
 A frozen encoder never runs in training. `molly speaker embed` stores its embedding of every token
 row once, and `molly speaker probe` scores those embeddings with linear probes on the dev split's
-held-out speakers before any LM run. A new model is a `WindowedEncoder` subclass with `load` and
-`embed`, registered under a name. With targets from `molly speaker targets`, proxy losses tie the
-embedding to the user's profile and identity: one linear classifier per label, and the cosine to
-the speaker's WavLM x-vector, centered over the training speakers. When streaming, the encoder
-runs eagerly before each CUDA-graph step. The embedding is saved with the adapter; a frozen
-encoder is saved by its spec alone.
+held-out speakers before any LM run. [docs/speaker-encoders.md](docs/speaker-encoders.md) shows
+how to add an encoder, test and compare it, and train with it. With targets from `molly speaker
+targets`, proxy losses tie the embedding to the user's profile and identity: one linear classifier
+per label, and the cosine to the speaker's WavLM x-vector, centered over the training speakers.
+When streaming, the encoder runs eagerly before each CUDA-graph step. The embedding is saved with
+the adapter; a frozen encoder is saved by its spec alone.
 
 On the RTX 3070, the TTS takes ~3 s per utterance (`--tts-workers` shards it across processes
 and GPUs). Rendering plays 2 conversations at a time (the batch fits itself to free memory), at

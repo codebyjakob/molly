@@ -2,12 +2,12 @@
 
     uv run python tests/test_speaker_embedding.py              # CPU
     uv run python tests/test_speaker_embedding.py cuda         # the GPU, also through the CUDA-graph step
-    uv run python tests/test_speaker_embedding.py cuda wavlm   # also encoders that load a pretrained model
+    uv run python tests/test_speaker_embedding.py cuda pretrained   # also `PRETRAINED` (downloads)
 
 An encoder must be causal and stream exactly what its parallel pass computes. The embedding must
 give dialogue step `t` the frame `t - 1 - max_delay`, in teacher forcing, in streaming and through
 the generator. Caches, batches and adapters must round-trip. Every check runs for every encoder, so
-a new encoder needs only its spec added to `SPECS`.
+a new encoder needs only its spec added to `SPECS` (or `PRETRAINED`, if it loads a pretrained model).
 """
 
 import json
@@ -306,7 +306,7 @@ def test_stream_resampler() -> None:
 
 if __name__ == "__main__":
     device = sys.argv[1] if len(sys.argv) > 1 else "cpu"
-    specs = SPECS + (PRETRAINED if "wavlm" in sys.argv[2:] else [])
+    specs = SPECS + (PRETRAINED if "pretrained" in sys.argv[2:] else [])
     test_spec()
     test_stream_resampler()
     test_encoders(device, specs)
