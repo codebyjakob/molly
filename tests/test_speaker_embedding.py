@@ -50,7 +50,7 @@ class Toy(WindowedEncoder):
 
 
 SPECS = ["mimi:dim=64,layers=2,repo=null", "mimi-mean:repo=null", "toy"]
-PRETRAINED = ["wavlm:stride=12,window=25"]
+PRETRAINED = ["wavlm:stride=12,window=25", "ecapa:stride=12,window=25"]
 
 
 def _user(batch: int, frames: int, seed: int = 0) -> tuple[torch.Tensor, torch.Tensor]:

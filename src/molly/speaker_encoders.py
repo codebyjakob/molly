@@ -258,3 +258,34 @@ class WavLM(WindowedEncoder):
 
     def embed(self, model: nn.Module, wav: Tensor) -> Tensor:
         return F.normalize(model(input_values=wav).embeddings, dim=-1)  # (its features take raw audio)
+
+
+@register("ecapa")
+class ECAPA(WindowedEncoder):
+    """ECAPA-TDNN speaker embeddings (SpeechBrain, VoxCeleb; 192-d, unit length) of the last `window`
+    frames. Needs `speechbrain` (and `torchaudio`), which are not core dependencies:
+    `uv run --with speechbrain ...`.
+
+    The model's own `encode_batch` moves its input to the device it was loaded on, so `embed` runs
+    its three parts (fbank features, mean normalization, TDNN) directly instead, on whatever device
+    `prepare` placed them."""
+
+    CHECKPOINT, REVISION = "speechbrain/spkrec-ecapa-voxceleb", "0f99f2d0ebe89ac095bcc5903c4dd8f72b367286"
+    MIN_FRAMES = 3  # 0.24 s: the fbank front end and attentive pooling need a few dozen frames
+
+    def __init__(self, stride: int = 12, window: int = 125) -> None:
+        if min(stride, window) < self.MIN_FRAMES:
+            raise ValueError(f"ECAPA embeds windows of at least {self.MIN_FRAMES} frames (stride and window)")
+        super().__init__(192, stride, window)
+
+    def load(self) -> nn.Module:
+        from huggingface_hub import snapshot_download
+        from speechbrain.inference.speaker import EncoderClassifier
+
+        path = snapshot_download(self.CHECKPOINT, revision=self.REVISION)
+        return EncoderClassifier.from_hparams(source=path, savedir=path).mods  # (fbank, norm, TDNN, head)
+
+    def embed(self, model: nn.Module, wav: Tensor) -> Tensor:
+        lens = torch.ones(wav.shape[0], device=wav.device)
+        feats = model.mean_var_norm(model.compute_features(wav), lens)
+        return F.normalize(model.embedding_model(feats, lens).squeeze(1), dim=-1)
