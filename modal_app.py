@@ -26,7 +26,7 @@ app = modal.App("molly")
 image = (
     modal.Image.debian_slim(python_version="3.14")
     .apt_install("build-essential")  # Triton compiles its launchers (torch.compile)
-    .uv_sync(extras=["speaker"])
+    .uv_sync(extras=["speaker", "ecapa"])
     .env({"PYTHONPATH": "/root/src", "HF_HOME": "/hf", "PYTHON_CPU_COUNT": "8"})  # process pools: 8 cores
     .add_local_dir("src", "/root/src")
 )

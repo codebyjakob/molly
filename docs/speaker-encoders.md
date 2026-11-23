@@ -49,6 +49,8 @@ class ReDimNet2(WindowedEncoder):
 ```
 
 > This example passes the entire test suite. It isn't included in the repo because it requires `torchaudio`, which isn't a core Molly dependency—you can run it with `uv run --with torchaudio`.
+>
+> `ecapa` is included, behind an optional extra: its dependency (speechbrain, which brings `torchaudio`) is declared as `molly[ecapa]` (`uv sync --extra ecapa`), and its pretrained test runs only when speechbrain is installed. An encoder whose model needs more packages can follow the same pattern.
 
 A few practical details to keep in mind when implementing a `WindowedEncoder`:
 

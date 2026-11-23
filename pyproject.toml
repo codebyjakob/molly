@@ -28,6 +28,8 @@ speaker = [
   "torchmetrics>=1.9.0",
   "transformers>=5.20.0",
 ]
+# The `ecapa` speaker encoder (SpeechBrain's ECAPA-TDNN; brings torchaudio).
+ecapa = ["speechbrain>=1.1"]
 
 [project.scripts]
 molly = "molly:main"

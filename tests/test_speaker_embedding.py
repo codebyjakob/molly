@@ -3,6 +3,7 @@
     uv run python tests/test_speaker_embedding.py              # CPU
     uv run python tests/test_speaker_embedding.py cuda         # the GPU, also through the CUDA-graph step
     uv run python tests/test_speaker_embedding.py cuda pretrained   # also `PRETRAINED` (downloads)
+    uv run --extra ecapa python tests/test_speaker_embedding.py cuda pretrained   # with `ecapa`
 
 An encoder must be causal and stream exactly what its parallel pass computes. The embedding must
 give dialogue step `t` the frame `t - 1 - max_delay`, in teacher forcing, in streaming and through
@@ -10,6 +11,7 @@ the generator. Caches, batches and adapters must round-trip. Every check runs fo
 a new encoder needs only its spec added to `SPECS` (or `PRETRAINED`, if it loads a pretrained model).
 """
 
+import importlib.util
 import json
 import sys
 import tempfile
@@ -50,7 +52,9 @@ class Toy(WindowedEncoder):
 
 
 SPECS = ["mimi:dim=64,layers=2,repo=null", "mimi-mean:repo=null", "toy"]
-PRETRAINED = ["wavlm:stride=12,window=25", "ecapa:stride=12,window=25"]
+PRETRAINED = ["wavlm:stride=12,window=25"] + (
+    ["ecapa:stride=12,window=25"] if importlib.util.find_spec("speechbrain") else []  # the `ecapa` extra
+)
 
 
 def _user(batch: int, frames: int, seed: int = 0) -> tuple[torch.Tensor, torch.Tensor]:

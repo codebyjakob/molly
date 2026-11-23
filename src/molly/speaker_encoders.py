@@ -23,6 +23,8 @@ spec, e.g. `wavlm:stride=12,window=125`.
     mimi       a small causal transformer over the Mimi latents (trainable)
     mimi-mean  the running mean of the Mimi latents (frozen; a baseline that needs no training)
     wavlm      WavLM x-vectors (`microsoft/wavlm-base-plus-sv`) of a sliding window (frozen)
+    ecapa      ECAPA-TDNN embeddings (SpeechBrain, VoxCeleb) of a sliding window (frozen; needs
+               the `ecapa` extra)
 """
 
 from __future__ import annotations
@@ -262,30 +264,46 @@ class WavLM(WindowedEncoder):
 
 @register("ecapa")
 class ECAPA(WindowedEncoder):
-    """ECAPA-TDNN speaker embeddings (SpeechBrain, VoxCeleb; 192-d, unit length) of the last `window`
-    frames. Needs `speechbrain` (and `torchaudio`), which are not core dependencies:
-    `uv run --with speechbrain ...`.
+    """ECAPA-TDNN speaker embeddings (`speechbrain/spkrec-ecapa-voxceleb`; 192-d, unit length) of the
+    last `window` frames. Needs the `ecapa` extra (speechbrain, which brings torchaudio):
+    `uv sync --extra ecapa`, or `uv run --with speechbrain ...`.
 
-    The model's own `encode_batch` moves its input to the device it was loaded on, so `embed` runs
-    its three parts (fbank features, mean normalization, TDNN) directly instead, on whatever device
-    `prepare` placed them."""
+    `load` builds the two parts `embed` needs from the pinned config, the fbank front end and the
+    TDNN, and downloads only the TDNN's weights at the pinned revision, instead of using
+    SpeechBrain's `from_hparams` (which guesses a device, fetches the files its config lists at
+    `main` and links them into the snapshot, and loads a classifier head nothing uses). Its fbank
+    keeps its STFT window and filter matrix on the CPU (plain tensors, not buffers), so on the GPU
+    each update copies them over: about 0.6 ms per update."""
 
     CHECKPOINT, REVISION = "speechbrain/spkrec-ecapa-voxceleb", "0f99f2d0ebe89ac095bcc5903c4dd8f72b367286"
-    MIN_FRAMES = 3  # 0.24 s: the fbank front end and attentive pooling need a few dozen frames
+    MIN_FRAMES = 1  # one 80 ms frame (9 fbank frames) covers the TDNN's widest padding
 
     def __init__(self, stride: int = 12, window: int = 125) -> None:
         if min(stride, window) < self.MIN_FRAMES:
-            raise ValueError(f"ECAPA embeds windows of at least {self.MIN_FRAMES} frames (stride and window)")
+            raise ValueError(f"ECAPA embeds windows of at least {self.MIN_FRAMES} frame (stride and window)")
         super().__init__(192, stride, window)
 
     def load(self) -> nn.Module:
-        from huggingface_hub import snapshot_download
-        from speechbrain.inference.speaker import EncoderClassifier
+        from huggingface_hub import hf_hub_download
 
-        path = snapshot_download(self.CHECKPOINT, revision=self.REVISION)
-        return EncoderClassifier.from_hparams(source=path, savedir=path).mods  # (fbank, norm, TDNN, head)
+        tf32 = torch.backends.cuda.matmul.allow_tf32
+        from speechbrain.lobes.features import Fbank  # (importing SpeechBrain turns on TF32 globally)
+        from speechbrain.lobes.models.ECAPA_TDNN import ECAPA_TDNN
+
+        torch.backends.cuda.matmul.allow_tf32 = tf32
+        tdnn = ECAPA_TDNN(  # the pinned hyperparams.yaml
+            80,
+            channels=[1024, 1024, 1024, 1024, 3072],
+            kernel_sizes=[5, 3, 3, 3, 1],
+            dilations=[1, 2, 3, 4, 1],
+            attention_channels=128,
+            lin_neurons=192,
+        )
+        path = hf_hub_download(self.CHECKPOINT, "embedding_model.ckpt", revision=self.REVISION)
+        tdnn.load_state_dict(torch.load(path, map_location="cpu", weights_only=True))
+        return nn.ModuleDict({"fbank": Fbank(n_mels=80), "tdnn": tdnn})
 
     def embed(self, model: nn.Module, wav: Tensor) -> Tensor:
-        lens = torch.ones(wav.shape[0], device=wav.device)
-        feats = model.mean_var_norm(model.compute_features(wav), lens)
-        return F.normalize(model.embedding_model(feats, lens).squeeze(1), dim=-1)
+        feats = model.fbank(wav)
+        feats = feats - feats.mean(1, keepdim=True)  # the config's per-clip mean normalization (no std)
+        return F.normalize(model.tdnn(feats).squeeze(1), dim=-1)
