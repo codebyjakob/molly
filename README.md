@@ -118,7 +118,8 @@ model. The encoders:
 - `wavlm:stride=12,window=125`: WavLM x-vectors of the last 10 s of the user's audio, updated
   every second (frozen);
 - `ecapa:stride=12,window=125`: ECAPA-TDNN embeddings (SpeechBrain, VoxCeleb) of the same window
-  (frozen; needs the `ecapa` extra, i.e. speechbrain and torchaudio: `uv sync --extra ecapa`);
+  (frozen; needs the `ecapa` extra, i.e. speechbrain and torchaudio:
+  `uv sync --extra speaker --extra ecapa`);
 - `mimi-mean`: the running mean of the Mimi latents (frozen; a baseline).
 
 A frozen encoder never runs in training. `molly speaker embed` stores its embedding of every token

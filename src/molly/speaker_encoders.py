@@ -266,7 +266,7 @@ class WavLM(WindowedEncoder):
 class ECAPA(WindowedEncoder):
     """ECAPA-TDNN speaker embeddings (`speechbrain/spkrec-ecapa-voxceleb`; 192-d, unit length) of the
     last `window` frames. Needs the `ecapa` extra (speechbrain, which brings torchaudio):
-    `uv sync --extra ecapa`, or `uv run --with speechbrain ...`.
+    `uv sync --extra speaker --extra ecapa`, or `uv run --with speechbrain ...`.
 
     `load` builds the two parts `embed` needs from the pinned config, the fbank front end and the
     TDNN, and downloads only the TDNN's weights at the pinned revision, instead of using
