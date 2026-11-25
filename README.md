@@ -48,6 +48,45 @@ Measured on an RTX 3070 with ~6 GB free (the desktop uses the rest):
 | QLoRA, all 16 depth steps, 512 frames | 341 frames/s, 5.6 GiB peak |
 | QLoRA, agent steps only (`--user-weight 0`), 1024 frames | 508 frames/s, 5.5 GiB peak |
 
+## Browser API
+
+`molly.api.create_app(chat, voice=..., role=...)` wraps an already loaded, batch-size-one
+`DuplexChat` in a FastAPI ASGI app. A Modal web function can return this app. Install the
+optional web dependencies and run its CPU-only checks with:
+
+```bash
+uv sync --extra api
+uv run --extra api python tests/test_api.py
+```
+
+During server startup, after loading the model, codec and tokenizer:
+
+```python
+from molly.api import create_app
+from molly.chat import DuplexChat
+
+chat = DuplexChat(lm, mimi, tokenizer)
+web = create_app(chat, voice="/path/to/NATF2.pt", role="You enjoy having a good conversation.")
+# Return web from the Modal ASGI function.
+```
+
+`GET /health` checks that the web app is responding. A browser connects to `/ws/audio` by
+WebSocket and waits for the JSON `ready` message, which specifies `sample_rate: 24000`,
+`frame_size: 1920`, `channels: 1` and `sample_format: "float32le"`.
+
+- **Microphone in:** each binary message contains exactly 1920 mono, little-endian float32
+  samples in [-1, 1] (80 ms). The browser resamples to 24 kHz, buffers whole frames and keeps
+  sending silence as well as speech, including while the agent speaks.
+- **Agent out:** binary messages contain audio in the same format; JSON messages shaped
+  `{"type": "text", "text": "..."}` contain text to append. Warm-up may produce no output.
+- **Sessions:** one active conversation per app. A second connection closes with 1013;
+  malformed audio closes with 1003 and model errors with 1011. Each accepted conversation
+  resets the model state, and disconnect cleanup stops the codec. Model work runs on one
+  dedicated thread so HTTP requests remain responsive.
+
+This is the transport layer: the browser microphone/playback page and Modal web deployment
+are separate next steps. The tests use a fake chat; they do not download models or use a GPU.
+
 ## Speaker-aware fine-tuning
 
 Teach the model to answer questions about the user's own voice ("How old do I sound?", "Describe

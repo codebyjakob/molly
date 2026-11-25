@@ -15,6 +15,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+api = ["anyio>=4.0.0", "fastapi>=0.115.0", "uvicorn[standard]>=0.30.0"]
 audio = ["pyloudnorm>=0.1.1", "sounddevice>=0.5.0", "soundfile>=0.13.1", "soxr>=1.0.0"]
 # Speaker-aware fine-tuning data + evaluation (the voice-cloning TTS runs in its own uv environment).
 speaker = [
@@ -35,7 +36,7 @@ ecapa = ["speechbrain>=1.1"]
 molly = "molly:main"
 
 [dependency-groups]
-dev = ["ruff>=0.16.0"]
+dev = ["httpx>=0.27.0", "ruff>=0.16.0"]
 
 [build-system]
 requires = ["uv_build>=0.12.7,<0.13.0"]
