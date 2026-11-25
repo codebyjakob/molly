@@ -25,6 +25,8 @@ spec, e.g. `wavlm:stride=12,window=125`.
     wavlm      WavLM x-vectors (`microsoft/wavlm-base-plus-sv`) of a sliding window (frozen)
     ecapa      ECAPA-TDNN embeddings (SpeechBrain, VoxCeleb) of a sliding window (frozen; needs
                the `ecapa` extra)
+    redimnet2  ReDimNet2 embeddings (VoxCeleb2) of a sliding window (frozen; needs the `redimnet2`
+               extra)
 """
 
 from __future__ import annotations
@@ -307,3 +309,29 @@ class ECAPA(WindowedEncoder):
         feats = model.fbank(wav)
         feats = feats - feats.mean(1, keepdim=True)  # the config's per-clip mean normalization (no std)
         return F.normalize(model.tdnn(feats).squeeze(1), dim=-1)
+
+
+@register("redimnet2")
+class ReDimNet2(WindowedEncoder):
+    """ReDimNet2 speaker embeddings (`PalabraAI/redimnet2`, trained on VoxCeleb2; 192-d, unit length)
+    of the last `window` frames. `model` is its size (`b0` to `b6`), `train_type` its training stage
+    (`ptn` pretraining, `lm` large-margin fine-tuning). Needs the `redimnet2` extra (torchaudio and
+    scipy, which its code imports): `uv sync --extra speaker --extra redimnet2`.
+
+    The repo is not a package: torch.hub loads its code at the pinned commit, and that code loads
+    its weights from the repo's v1.0.0 release (a pickle, `weights_only=False`). Both are cached in
+    torch.hub's directory, so it loads offline after the first time. It embeds clips of any length
+    from one frame on."""
+
+    REPO, COMMIT = "PalabraAI/redimnet2", "c5bbe0b76e37df698c403f8844e41304ceab6307"
+
+    def __init__(self, model: str = "b2", train_type: str = "lm", stride: int = 12, window: int = 125) -> None:
+        super().__init__(192, stride, window)
+        self.hub = {"model_name": model, "train_type": train_type}
+
+    def load(self) -> nn.Module:
+        repo = f"{self.REPO}:{self.COMMIT}"
+        return torch.hub.load(repo, "redimnet2", skip_validation=True, trust_repo=True, verbose=False, **self.hub)
+
+    def embed(self, model: nn.Module, wav: Tensor) -> Tensor:
+        return F.normalize(model(wav), dim=-1)  # (its mel front end takes raw audio)

@@ -30,6 +30,8 @@ speaker = [
 ]
 # The `ecapa` speaker encoder (SpeechBrain's ECAPA-TDNN; brings torchaudio).
 ecapa = ["speechbrain>=1.1"]
+# The `redimnet2` speaker encoder (its torch.hub code imports torchaudio and scipy).
+redimnet2 = ["scipy>=1.16", "torchaudio>=2.11"]
 
 [project.scripts]
 molly = "molly:main"

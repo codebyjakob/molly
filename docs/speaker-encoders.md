@@ -20,37 +20,32 @@ Add your encoder class to `src/molly/speaker_encoders.py`. Molly inspects this f
 
 If you are integrating an off-the-shelf speaker-verification or x-vector model, subclass `WindowedEncoder`. Every `stride` frames, it extracts an embedding from the most recent `window` frames of 16 kHz user audio and holds that embedding constant until the next update.
 
-Here is a complete example wrapping ReDimNet2:
+Here is a complete example, the repo's ReDimNet2 encoder (docstring shortened):
 
 ```python
-COMMIT = "c5bbe0b76e37df698c403f8844e41304ceab6307"  # Pins both code and weights
-
-
 @register("redimnet2")
 class ReDimNet2(WindowedEncoder):
     """ReDimNet2 speaker embeddings (192-d, unit length) over the last `window` frames."""
+
+    # Pins its code, which names its weights (the repo's v1.0.0 release)
+    REPO, COMMIT = "PalabraAI/redimnet2", "c5bbe0b76e37df698c403f8844e41304ceab6307"
 
     def __init__(self, model: str = "b2", train_type: str = "lm", stride: int = 12, window: int = 125) -> None:
         super().__init__(192, stride, window)  # (embedding dim, stride, window)
         self.hub = {"model_name": model, "train_type": train_type}
 
     def load(self) -> nn.Module:
-        return torch.hub.load(
-            f"PalabraAI/redimnet2:{COMMIT}",
-            "redimnet2",
-            skip_validation=True,
-            trust_repo=True,
-            **self.hub,
-        )
+        repo = f"{self.REPO}:{self.COMMIT}"
+        return torch.hub.load(repo, "redimnet2", skip_validation=True, trust_repo=True, verbose=False, **self.hub)
 
     def embed(self, model: nn.Module, wav: Tensor) -> Tensor:
         return F.normalize(model(wav), dim=-1)
 
 ```
 
-> This example passes the entire test suite. It isn't included in the repo because it requires `torchaudio`, which isn't a core Molly dependency—you can run it with `uv run --with torchaudio`.
+> Its code imports `torchaudio` and `scipy`, which aren't core Molly dependencies, so they are declared as the `redimnet2` extra (`uv sync --extra speaker --extra redimnet2`), and its pretrained test runs only when both are installed.
 >
-> `ecapa` is included, behind an optional extra: its dependency (speechbrain, which brings `torchaudio`) is declared as `molly[ecapa]` (`uv sync --extra speaker --extra ecapa`), and its pretrained test runs only when speechbrain is installed. An encoder whose model needs more packages can follow the same pattern.
+> `ecapa` is included the same way: its dependency (speechbrain, which brings `torchaudio`) is declared as `molly[ecapa]` (`uv sync --extra speaker --extra ecapa`), and its pretrained test runs only when speechbrain is installed. An encoder whose model needs more packages can follow the same pattern.
 
 A few practical details to keep in mind when implementing a `WindowedEncoder`:
 
