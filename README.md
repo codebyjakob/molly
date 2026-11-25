@@ -70,6 +70,14 @@ web = create_app(chat, voice="/path/to/NATF2.pt", role="You enjoy having a good 
 # Return web from the Modal ASGI function.
 ```
 
+`GET /` serves the basic demo page, and `/static/` serves its JavaScript. The page checks
+`GET /health` and displays server availability. Start/Stop are disabled until microphone
+capture and playback are connected; opening the page does not open a voice session.
+
+Run `modal serve modal_app.py` from the repository root, then open the `voice_api` URL
+printed by Modal (at `/`). The existing Modal image includes the page and JavaScript
+because it copies `src/`. The first page load can wait for the GPU model to load.
+
 `GET /health` checks that the web app is responding. A browser connects to `/ws/audio` by
 WebSocket and waits for the JSON `ready` message, which specifies `sample_rate: 24000`,
 `frame_size: 1920`, `channels: 1` and `sample_format: "float32le"`.
@@ -84,8 +92,8 @@ WebSocket and waits for the JSON `ready` message, which specifies `sample_rate: 
   resets the model state, and disconnect cleanup stops the codec. Model work runs on one
   dedicated thread so HTTP requests remain responsive.
 
-This is the transport layer: the browser microphone/playback page and Modal web deployment
-are separate next steps. The tests use a fake chat; they do not download models or use a GPU.
+Microphone capture and audio playback are the next steps. The tests use a fake chat;
+they do not download models or use a GPU.
 
 ## Speaker-aware fine-tuning
 

@@ -22,12 +22,15 @@ from pathlib import Path
 import numpy as np
 from anyio import CancelScope
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 
 from .chat import DuplexChat
 from .config import FRAME_SIZE, SAMPLE_RATE
 
 log = logging.getLogger(__name__)
 PCM = np.dtype("<f4")
+WEB_DIR = Path(__file__).with_name("web")
 
 
 class InvalidAudio(ValueError):
@@ -82,6 +85,11 @@ def create_app(chat: DuplexChat, *, voice: str | Path | None = None, role: str |
             worker.shutdown(wait=True, cancel_futures=True)
 
     web = FastAPI(lifespan=lifespan)
+    web.mount("/static", StaticFiles(directory=WEB_DIR), name="static")
+
+    @web.get("/", response_class=FileResponse, include_in_schema=False)
+    async def index():
+        return FileResponse(WEB_DIR / "index.html", media_type="text/html")
 
     @web.get("/health")
     async def health():

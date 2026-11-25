@@ -48,6 +48,19 @@ def ready(ws):
     }
 
 
+def test_page_and_static_assets():
+    chat = FakeChat()
+    with TestClient(create_app(chat)) as client:
+        page = client.get("/")
+        assert page.status_code == 200
+        assert page.headers["content-type"].startswith("text/html")
+        assert 'src="/static/app.js"' in page.text
+        script = client.get("/static/app.js")
+        assert script.status_code == 200 and "javascript" in script.headers["content-type"]
+        assert client.get("/health").json() == {"status": "ok"}
+    assert not chat.starts and chat.stops == 0
+
+
 def test_stream_and_reconnect():
     chat = FakeChat()
     frame = np.linspace(-1, 1, FRAME_SIZE, dtype="<f4")
@@ -173,6 +186,7 @@ def test_disconnect_during_inference():
 
 
 if __name__ == "__main__":
+    test_page_and_static_assets()
     test_stream_and_reconnect()
     test_busy_session()
     test_bad_frames()
