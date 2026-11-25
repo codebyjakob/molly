@@ -90,7 +90,7 @@ MODELS = {
     "custom": {"lm": "/work/runs/full/model.safetensors"},
 }
 VOICE = "NATF2.pt"
-ROLE = "You enjoy having a good conversation."
+ROLE = "You are a wise and friendly teacher. Answer questions or provide advice in a clear and engaging way."
 
 
 @app.function(

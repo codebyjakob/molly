@@ -54,6 +54,11 @@
       button:not(:disabled):hover { background: var(--soft); }
       button:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
       .hint { margin: 16px 0 0; color: var(--muted); font-size: 14px; line-height: 1.6; }
+      .microphone { margin-top: 24px; display: grid; gap: 8px; }
+      .microphone label { font-size: 14px; }
+      .microphone meter { width: 100%; height: 18px; accent-color: var(--accent); }
+      .microphone small { color: var(--muted); font-size: 13px; }
+      #transcript { min-height: 110px; white-space: pre-wrap; line-height: 1.7; }
       h2 { margin: 0 0 24px; font-size: 15px; font-weight: 600; }
       .empty { min-height: 110px; display: grid; place-content: center; text-align: center; }
       .empty p { margin: 0; }
@@ -78,7 +83,7 @@
       </header>
 
       <h1>Your voice, in conversation.</h1>
-      <p class="intro">Connect to Molly and prepare a conversation. Live microphone capture and audio playback are coming next.</p>
+      <p class="intro">Speak to Molly and follow the replies below. Audio playback is coming next; use headphones for this demo.</p>
 
       <section class="panel" aria-label="Voice controls">
         <div class="controls">
@@ -86,14 +91,19 @@
           <button id="stop" type="button" disabled aria-describedby="session-status session-detail">Stop</button>
         </div>
         <p id="session-status" class="status session-status" data-state="disconnected" role="status" aria-live="polite">Disconnected</p>
-        <p id="session-detail" class="hint">Start to prepare a conversation. Microphone capture and playback are coming next.</p>
+        <p id="session-detail" class="hint">Start to connect and enable your microphone. Audio playback is coming next.</p>
+        <div class="microphone">
+          <label for="microphone-level">Microphone level</label>
+          <meter id="microphone-level" min="0" max="1" value="0">0</meter>
+          <small id="microphone-status" role="status" aria-live="polite">Microphone off</small>
+        </div>
       </section>
 
       <section class="panel" aria-labelledby="conversation-heading">
         <h2 id="conversation-heading">Conversation</h2>
         <div id="transcript" class="empty" role="log" aria-live="polite" aria-label="Assistant transcript">
           <p>No messages yet</p>
-          <p>When voice chat is connected, Molly’s words will appear here.</p>
+          <p>When you speak, Molly’s words will appear here.</p>
         </div>
       </section>
 

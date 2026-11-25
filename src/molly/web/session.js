@@ -1,8 +1,11 @@
+import { FRAME_BYTES, FRAME_SIZE, SAMPLE_RATE } from "./audio-utils.js";
+
 // Own one socket at a time. The page supplies the function that displays state.
 export class VoiceSession {
   constructor({
     pageURL,
     onChange,
+    onText = () => {},
     makeSocket = (url) => new WebSocket(url),
     timeoutMs = 120000,
     closeTimeoutMs = 5000,
@@ -11,6 +14,7 @@ export class VoiceSession {
     url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
     this.url = url.href;
     this.onChange = onChange;
+    this.onText = onText;
     this.makeSocket = makeSocket;
     this.timeoutMs = timeoutMs;
     this.closeTimeoutMs = closeTimeoutMs;
@@ -61,7 +65,7 @@ export class VoiceSession {
     });
 
     socket.addEventListener("message", (event) => {
-      if (!isCurrent() || this.state !== "preparing" || typeof event.data !== "string") return;
+      if (!isCurrent() || this.state === "stopping" || typeof event.data !== "string") return;
       let message;
       try {
         message = JSON.parse(event.data);
@@ -69,9 +73,16 @@ export class VoiceSession {
         this.finish("error", "The server sent an invalid response. Please try Start again.");
         return;
       }
-      if (message?.type === "ready") {
+      if (message?.type === "ready" && this.state === "preparing") {
+        if (message.sample_rate !== SAMPLE_RATE || message.frame_size !== FRAME_SIZE ||
+            message.channels !== 1 || message.sample_format !== "float32le") {
+          this.finish("error", "The server uses an unsupported audio format. Refresh the page and try again.");
+          return;
+        }
         this.clearTimer();
         this.update("ready");
+      } else if (message?.type === "text" && this.state === "ready" && typeof message.text === "string") {
+        this.onText(message.text);
       }
     });
 
@@ -100,6 +111,27 @@ export class VoiceSession {
         this.finish("error", "The conversation took too long to prepare. Stop any other session and try again.");
       }
     }, this.timeoutMs);
+  }
+
+  sendFrame(pcm) {
+    const socket = this.socket;
+    if (!socket || this.state !== "ready" || socket.readyState !== 1) return false;
+    if (!(pcm instanceof ArrayBuffer) || pcm.byteLength !== FRAME_BYTES) {
+      this.finish("error", "The microphone produced an invalid audio frame. Please try Start again.");
+      return false;
+    }
+    // Bound unsent audio to about one second instead of accumulating a long delay.
+    if (socket.bufferedAmount + pcm.byteLength > FRAME_BYTES * 12) {
+      this.finish("error", "The connection is falling behind. Check your network and try Start again.");
+      return false;
+    }
+    try {
+      socket.send(pcm);
+      return true;
+    } catch {
+      this.finish("error", "Audio could not be sent. Please try Start again.");
+      return false;
+    }
   }
 
   stop() {

@@ -1,4 +1,5 @@
 import { VoiceSession } from "./session.js";
+import { MicrophoneCapture, microphoneError } from "./audio.js";
 
 // HTTP availability and the conversation connection have separate indicators.
 const status = document.querySelector("#server-status");
@@ -8,12 +9,20 @@ const startButton = document.querySelector("#start");
 const stopButton = document.querySelector("#stop");
 const sessionStatus = document.querySelector("#session-status");
 const sessionDetail = document.querySelector("#session-detail");
+const meter = document.querySelector("#microphone-level");
+const microphoneStatus = document.querySelector("#microphone-status");
+const transcript = document.querySelector("#transcript");
+
+let capture = null;
+let micState = "off";
+let hasText = false;
+let lastSession = { state: "disconnected", message: "" };
 
 const states = {
-  disconnected: ["Disconnected", "Start to prepare a conversation. Microphone capture and playback are coming next."],
+  disconnected: ["Disconnected", "Start to connect and enable your microphone. Use headphones; audio playback is coming next."],
   connecting: ["Connecting…", "Opening a connection to the voice server. You can stop at any time."],
   preparing: ["Preparing conversation…", "The model is preparing a fresh conversation. You can stop at any time."],
-  ready: ["Session ready", "Your session is ready. Microphone capture and playback are coming next."],
+  ready: ["Session ready", "Starting microphone capture…"],
   stopping: ["Stopping…", "Closing the conversation connection."],
   error: ["Connection problem", "Please try Start again."],
 };
@@ -25,10 +34,76 @@ function showSession({ state, message }) {
   sessionDetail.textContent = message || description;
   startButton.disabled = ["connecting", "preparing", "ready", "stopping"].includes(state);
   stopButton.disabled = !["connecting", "preparing", "ready"].includes(state);
+  if (state === "ready" && micState === "requesting") {
+    sessionStatus.textContent = "Allow microphone access";
+    sessionDetail.textContent = "Allow access in your browser, or press Stop to cancel this session.";
+  } else if (state === "ready" && micState === "active") {
+    sessionStatus.textContent = "Listening";
+    sessionDetail.textContent = "Your audio is being sent to Molly. Replies appear below; audio playback is coming next.";
+  }
 }
 
-const session = new VoiceSession({ pageURL: window.location.href, onChange: showSession });
-startButton.addEventListener("click", () => session.start());
+function onSessionChange(change) {
+  lastSession = change;
+  if (!["connecting", "preparing", "ready"].includes(change.state)) {
+    const previous = capture;
+    capture = null;
+    previous?.stop();
+    micState = "off";
+    meter.value = 0;
+    microphoneStatus.textContent = "Microphone off";
+  }
+  showSession(change);
+  if (change.state === "ready") void capture?.start();
+}
+
+function appendText(text) {
+  if (!text) return;
+  if (!hasText) {
+    transcript.textContent = "";
+    transcript.classList.remove("empty");
+    hasText = true;
+  }
+  transcript.textContent += text;
+}
+
+const session = new VoiceSession({ pageURL: window.location.href, onChange: onSessionChange, onText: appendText });
+
+async function startConversation() {
+  if (capture || session.socket) return;
+  const current = new MicrophoneCapture({
+    onFrame: (pcm) => { if (capture === current) session.sendFrame(pcm); },
+    onLevel: (level) => {
+      if (capture === current) meter.value = Math.max(level, meter.value * 0.8);
+    },
+    onState: (state) => {
+      if (capture !== current) return;
+      micState = state;
+      microphoneStatus.textContent = {
+        off: "Microphone off",
+        waiting: "Waiting for conversation",
+        requesting: "Waiting for microphone permission",
+        active: "Microphone live",
+      }[state];
+      showSession(lastSession);
+    },
+    onError: (message) => { if (capture === current) session.finish("error", message); },
+  });
+  capture = current;
+  hasText = false;
+  transcript.textContent = "Waiting for Molly’s words…";
+  transcript.classList.add("empty");
+  try {
+    // Start Web Audio inside the click; microphone permission waits for server ready.
+    const prepared = current.prepare();
+    session.start();
+    await prepared;
+  } catch (error) {
+    if (capture === current) session.finish("error", microphoneError(error));
+  }
+}
+
+startButton.addEventListener("click", () => { void startConversation(); });
 stopButton.addEventListener("click", () => session.stop());
 window.addEventListener("pagehide", () => session.dispose());
 

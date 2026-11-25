@@ -66,20 +66,33 @@ from molly.api import create_app
 from molly.chat import DuplexChat
 
 chat = DuplexChat(lm, mimi, tokenizer)
-web = create_app(chat, voice="/path/to/NATF2.pt", role="You enjoy having a good conversation.")
+web = create_app(
+    chat,
+    voice="/path/to/NATF2.pt",
+    role="You are a wise and friendly teacher. Answer questions or provide advice in a clear and engaging way.",
+)
 # Return web from the Modal ASGI function.
 ```
 
 `GET /` serves the basic demo page, and `/static/` serves its JavaScript. The page checks
-`GET /health` and displays server availability. Start opens `/ws/audio`, shows Connecting
-and Preparing, then waits for the backend's `ready` message before showing Session ready.
-Stop closes the connection; it also works while connecting or preparing. The page reports
-busy sessions, connection errors and preparation timeouts, and permits a fresh Start after
-the connection closes. Opening the page does not open a voice session.
+`GET /health` and displays server availability. Start unlocks Web Audio, opens `/ws/audio`,
+and waits for the backend's `ready` message before requesting microphone permission. Once
+permission is granted, the page shows Listening and a live microphone level meter, streams
+audio to the model, and displays incremental assistant text. Speaker playback is the next
+step. The browser requests automatic gain control, noise suppression and echo cancellation
+off to preserve voice characteristics; browser and device support can vary. Use headphones.
+
+Stop releases the microphone and audio context and closes the connection; it also works
+while connecting, preparing or waiting for microphone permission. A permission response
+that arrives after Stop has its stream released immediately. The page reports busy sessions,
+connection errors, microphone failures and preparation timeouts. Opening the page does not
+open a voice session or request microphone permission.
 
 Run `modal serve modal_app.py` from the repository root, then open the `voice_api` URL
 printed by Modal (at `/`). The existing Modal image includes the page and JavaScript
 because it copies `src/`. The first page load can wait for the GPU model to load.
+The Modal demo uses the released PersonaPlex base model and NVIDIA's assistant-role
+prompt above. Start a new session after changing `ROLE` so the new prompt is prefilled.
 
 `GET /health` checks that the web app is responding. A browser connects to `/ws/audio` by
 WebSocket and waits for the JSON `ready` message, which specifies `sample_rate: 24000`,
@@ -96,9 +109,22 @@ WebSocket and waits for the JSON `ready` message, which specifies `sample_rate: 
   dedicated thread so HTTP requests remain responsive.
 
 The connection lifecycle is in `src/molly/web/session.js`; `app.js` connects it to the UI.
-Run its dependency-free JavaScript checks with `node --test tests/test_web_session.mjs`.
-Microphone capture and audio playback are the next steps. The tests use fake chats and
-sockets; they do not download models, use a GPU or ask for microphone permission.
+`audio.js` owns the microphone's resources, and `capture-worklet.js` reads mono samples on
+the audio thread. `audio-utils.js` converts the context's actual sample rate to 24 kHz with
+a stateful low-pass resampler, buffers exact 1920-sample frames and encodes little-endian
+float32. The meter uses those samples' RMS level on a visual -60 to 0 dBFS scale. Silence is
+sent continuously. Excessive unsent audio ends the session with a retry message, rather
+than allowing an increasing delay. Capture never routes microphone audio to the speakers.
+
+Run the dependency-free JavaScript checks with:
+
+```bash
+node --test tests/test_web_audio.mjs tests/test_web_capture.mjs tests/test_web_session.mjs
+```
+
+The tests use fake chats, sockets and browser audio devices; they do not download models,
+use a GPU or ask for microphone permission. They cover sample rates and anti-aliasing,
+frame encoding, worklet buffer transfer, late permission results, cleanup and page wiring.
 
 ## Speaker-aware fine-tuning
 

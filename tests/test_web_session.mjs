@@ -2,6 +2,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { VoiceSession } from "../src/molly/web/session.js";
+import { FRAME_BYTES } from "../src/molly/web/audio-utils.js";
+import { fakeAudio, installGlobals } from "./web_audio_fakes.mjs";
 
 class FakeSocket {
   constructor(url) {
@@ -9,6 +11,8 @@ class FakeSocket {
     this.readyState = 0;
     this.handlers = new Map();
     this.closes = [];
+    this.sent = [];
+    this.bufferedAmount = 0;
   }
   addEventListener(type, handler) {
     const handlers = this.handlers.get(type) || [];
@@ -23,7 +27,10 @@ class FakeSocket {
     this.emit("open");
   }
   ready() {
-    this.emit("message", { data: JSON.stringify({ type: "ready" }) });
+    this.emit("message", { data: JSON.stringify({ type: "ready", sample_rate: 24000, frame_size: 1920, channels: 1, sample_format: "float32le" }) });
+  }
+  send(pcm) {
+    this.sent.push(pcm);
   }
   close(code, reason) {
     this.readyState = 2;
@@ -183,32 +190,57 @@ test("leaving the page closes the socket and cancels pending timeouts", (t) => {
   assert.equal(session.state, "disconnected");
 });
 
+test("microphone frames are sent only on a ready socket and excessive backlog ends the session", (t) => {
+  const { session, sockets } = setup(t);
+  const pcm = new ArrayBuffer(FRAME_BYTES);
+  assert.equal(session.sendFrame(pcm), false);
+  session.start();
+  sockets[0].open();
+  assert.equal(session.sendFrame(pcm), false);
+  sockets[0].ready();
+  assert.equal(session.sendFrame(pcm), true);
+  assert.deepEqual(sockets[0].sent, [pcm]);
+  sockets[0].bufferedAmount = FRAME_BYTES * 12;
+  assert.equal(session.sendFrame(pcm), false);
+  assert.equal(session.state, "error");
+  assert.equal(sockets[0].sent.length, 1);
+});
+
+test("an incompatible server format is rejected before capture", (t) => {
+  const { session, sockets } = setup(t);
+  session.start();
+  sockets[0].open();
+  sockets[0].emit("message", { data: JSON.stringify({ type: "ready", sample_rate: 48000 }) });
+  assert.equal(session.state, "error");
+});
+
 test("the page buttons and separate status labels follow the session lifecycle", async (t) => {
   class Element extends EventTarget {
     disabled = false;
     dataset = {};
     textContent = "";
+    value = 0;
+    classList = { add() {}, remove() {} };
     click() { if (!this.disabled) this.dispatchEvent(new Event("click")); }
   }
-  const ids = ["server-status", "server-detail", "check-server", "start", "stop", "session-status", "session-detail"];
+  const ids = ["server-status", "server-detail", "check-server", "start", "stop", "session-status", "session-detail", "microphone-level", "microphone-status", "transcript"];
   const elements = Object.fromEntries(ids.map((id) => [id, new Element()]));
   const page = new EventTarget();
   page.location = { href: "https://demo.example/" };
-  const previous = Object.fromEntries(["document", "window", "WebSocket", "fetch"].map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
   const sockets = [];
-  globalThis.document = { querySelector: (selector) => elements[selector.slice(1)] };
-  globalThis.window = page;
-  globalThis.WebSocket = class extends FakeSocket {
-    constructor(url) { super(url); sockets.push(this); }
-  };
-  globalThis.fetch = async () => ({ ok: true, json: async () => ({ status: "ok" }) });
-  t.after(() => {
-    page.dispatchEvent(new Event("pagehide"));
-    for (const [key, descriptor] of Object.entries(previous)) {
-      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
-      else delete globalThis[key];
-    }
+  const audio = fakeAudio();
+  installGlobals(t, {
+    document: { querySelector: (selector) => elements[selector.slice(1)] },
+    window: page,
+    WebSocket: class extends FakeSocket {
+      constructor(url) { super(url); sockets.push(this); }
+    },
+    fetch: async () => ({ ok: true, json: async () => ({ status: "ok" }) }),
+    AudioContext: audio.Context,
+    AudioWorkletNode: audio.Node,
+    navigator: { mediaDevices: { getUserMedia: audio.getMedia } },
   });
+  t.after(() => page.dispatchEvent(new Event("pagehide")));
 
   await import("../src/molly/web/app.js");
   await new Promise((resolve) => setImmediate(resolve));
@@ -224,9 +256,18 @@ test("the page buttons and separate status labels follow the session lifecycle",
   sockets[0].ready();
   assert.equal(elements["session-status"].textContent, "Session ready");
   assert.equal(elements["server-status"].textContent, "Server available");
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(elements["session-status"].textContent, "Listening");
+  audio.nodes[0].frame(new ArrayBuffer(FRAME_BYTES), 0.6);
+  assert.equal(sockets[0].sent.length, 1);
+  assert.equal(elements["microphone-level"].value, 0.6);
+  sockets[0].emit("message", { data: JSON.stringify({ type: "text", text: "Hello" }) });
+  assert.equal(elements.transcript.textContent, "Hello");
   elements.stop.click();
   assert.equal(elements.start.disabled, true);
   assert.equal(elements.stop.disabled, true);
+  assert.equal(elements["microphone-level"].value, 0);
+  assert.equal(audio.streams[0].getTracks()[0].stops, 1);
   sockets[0].serverClose();
   assert.equal(elements.start.disabled, false);
   assert.equal(elements.stop.disabled, true);
