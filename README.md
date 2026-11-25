@@ -218,6 +218,9 @@ model. The encoders:
 - `ecapa:stride=12,window=125`: ECAPA-TDNN embeddings (SpeechBrain, VoxCeleb) of the same window
   (frozen; needs the `ecapa` extra, i.e. speechbrain and torchaudio:
   `uv sync --extra speaker --extra ecapa`);
+- `redimnet2:model=b2,train_type=lm,stride=12,window=125`: ReDimNet2 embeddings (VoxCeleb2) of
+  the same window (frozen; needs the `redimnet2` extra, i.e. torchaudio and scipy:
+  `uv sync --extra speaker --extra redimnet2`);
 - `mimi-mean`: the running mean of the Mimi latents (frozen; a baseline).
 
 A frozen encoder never runs in training. `molly speaker embed` stores its embedding of every token

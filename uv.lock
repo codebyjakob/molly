@@ -813,6 +813,10 @@ audio = [
 ecapa = [
     { name = "speechbrain" },
 ]
+redimnet2 = [
+    { name = "scipy" },
+    { name = "torchaudio" },
+]
 speaker = [
     { name = "anthropic" },
     { name = "librosa" },
@@ -849,18 +853,20 @@ requires-dist = [
     { name = "pyarrow", marker = "extra == 'speaker'", specifier = ">=26.0.0" },
     { name = "pyloudnorm", marker = "extra == 'audio'", specifier = ">=0.1.1" },
     { name = "safetensors", specifier = ">=0.6.0" },
+    { name = "scipy", marker = "extra == 'redimnet2'", specifier = ">=1.16" },
     { name = "sentencepiece", specifier = ">=0.2.1" },
     { name = "sounddevice", marker = "extra == 'audio'", specifier = ">=0.5.0" },
     { name = "soundfile", marker = "extra == 'audio'", specifier = ">=0.13.1" },
     { name = "soxr", marker = "extra == 'audio'", specifier = ">=1.0.0" },
     { name = "speechbrain", marker = "extra == 'ecapa'", specifier = ">=1.1" },
     { name = "torch", specifier = ">=2.9.0" },
+    { name = "torchaudio", marker = "extra == 'redimnet2'", specifier = ">=2.11" },
     { name = "torchmetrics", marker = "extra == 'speaker'", specifier = ">=1.9.0" },
     { name = "tqdm", specifier = ">=4.67.0" },
     { name = "transformers", marker = "extra == 'speaker'", specifier = ">=5.20.0" },
     { name = "uvicorn", extras = ["standard"], marker = "extra == 'api'", specifier = ">=0.30.0" },
 ]
-provides-extras = ["api", "audio", "speaker", "ecapa"]
+provides-extras = ["api", "audio", "speaker", "ecapa", "redimnet2"]
 
 [package.metadata.requires-dev]
 dev = [

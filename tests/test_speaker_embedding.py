@@ -4,6 +4,7 @@
     uv run python tests/test_speaker_embedding.py cuda         # the GPU, also through the CUDA-graph step
     uv run python tests/test_speaker_embedding.py cuda pretrained   # also `PRETRAINED` (downloads)
     uv run --extra ecapa python tests/test_speaker_embedding.py cuda pretrained   # with `ecapa`
+    uv run --extra redimnet2 python tests/test_speaker_embedding.py cuda pretrained   # with `redimnet2`
 
 An encoder must be causal and stream exactly what its parallel pass computes. The embedding must
 give dialogue step `t` the frame `t - 1 - max_delay`, in teacher forcing, in streaming and through
@@ -52,8 +53,14 @@ class Toy(WindowedEncoder):
 
 
 SPECS = ["mimi:dim=64,layers=2,repo=null", "mimi-mean:repo=null", "toy"]
-PRETRAINED = ["wavlm:stride=12,window=25"] + (
-    ["ecapa:stride=12,window=25"] if importlib.util.find_spec("speechbrain") else []  # the `ecapa` extra
+PRETRAINED = (
+    ["wavlm:stride=12,window=25"]
+    + (["ecapa:stride=12,window=25"] if importlib.util.find_spec("speechbrain") else [])  # the `ecapa` extra
+    + (  # the `redimnet2` extra
+        ["redimnet2:stride=12,window=25"]
+        if importlib.util.find_spec("torchaudio") and importlib.util.find_spec("scipy")
+        else []
+    )
 )
 
 
