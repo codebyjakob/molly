@@ -90,11 +90,19 @@ that arrives after Stop has its stream released immediately. The page reports bu
 connection errors, microphone failures and preparation timeouts. Opening the page does not
 open a voice session or request microphone permission.
 
-Run `modal serve modal_app.py` from the repository root, then open the `voice_api` URL
+Run `modal serve modal_voice.py` from the repository root, then open the `voice_api` URL
 printed by Modal (at `/`). The existing Modal image includes the page and JavaScript
 because it copies `src/`. The first page load can wait for the GPU model to load.
 The Modal demo uses the released PersonaPlex base model and NVIDIA's assistant-role
 prompt above. Start a new session after changing `ROLE` so the new prompt is prefilled.
+
+`modal_voice.py` owns the browser deployment (`molly-voice`) and its `MODEL`, `MODELS`,
+`VOICE` and `ROLE` settings. Use `modal deploy modal_voice.py` for a persistent deployment.
+`modal_app.py` retains the batch-job app (`molly`), its command runner and optional judge;
+`modal run modal_app.py --cmd "..."` works as before. Both import the image and the same
+`molly` and `molly-hf` volumes from `modal_runtime.py`, which is explicitly included in
+their containers. The recordings volume, `.env` handling and judge settings belong to
+the batch app. GPU and serving limits stay beside each function.
 
 `GET /health` checks that the web app is responding. A browser connects to `/ws/audio` by
 WebSocket and waits for the JSON `ready` message, which specifies `sample_rate: 24000`,
