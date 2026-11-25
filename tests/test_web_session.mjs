@@ -44,10 +44,11 @@ class FakeSocket {
 
 function setup(t, pageURL = "https://demo.example/") {
   t.mock.timers.enable({ apis: ["setTimeout"] });
-  const sockets = [], changes = [];
+  const sockets = [], changes = [], audioFrames = [];
   const session = new VoiceSession({
     pageURL,
     onChange: (change) => changes.push(change),
+    onAudio: (pcm) => audioFrames.push(pcm),
     makeSocket: (url) => {
       const socket = new FakeSocket(url);
       sockets.push(socket);
@@ -55,7 +56,7 @@ function setup(t, pageURL = "https://demo.example/") {
     },
   });
   t.after(() => session.dispose());
-  return { session, sockets, changes };
+  return { session, sockets, changes, audioFrames };
 }
 
 test("Start waits for the server ready message; duplicate Start is ignored", (t) => {
@@ -214,6 +215,28 @@ test("an incompatible server format is rejected before capture", (t) => {
   assert.equal(session.state, "error");
 });
 
+test("binary audio is delivered only for the current ready session", (t) => {
+  const { session, sockets, audioFrames } = setup(t);
+  const pcm = new ArrayBuffer(FRAME_BYTES);
+  session.start();
+  sockets[0].open();
+  sockets[0].emit("message", { data: pcm });
+  assert.equal(audioFrames.length, 0);
+  sockets[0].ready();
+  sockets[0].emit("message", { data: pcm });
+  assert.equal(audioFrames.length, 1);
+  session.stop();
+  sockets[0].emit("message", { data: pcm });
+  sockets[0].serverClose();
+  session.start();
+  sockets[1].open();
+  sockets[1].ready();
+  sockets[0].emit("message", { data: pcm });
+  assert.equal(audioFrames.length, 1);
+  sockets[1].emit("message", { data: pcm });
+  assert.equal(audioFrames.length, 2);
+});
+
 test("the page buttons and separate status labels follow the session lifecycle", async (t) => {
   class Element extends EventTarget {
     disabled = false;
@@ -263,13 +286,29 @@ test("the page buttons and separate status labels follow the session lifecycle",
   assert.equal(elements["microphone-level"].value, 0.6);
   sockets[0].emit("message", { data: JSON.stringify({ type: "text", text: "Hello" }) });
   assert.equal(elements.transcript.textContent, "Hello");
+  sockets[0].emit("message", { data: new ArrayBuffer(FRAME_BYTES) });
+  assert.equal(audio.contexts[0].playbackSources.length, 1);
+  assert.equal(audio.contexts[0].playbackSources[0].buffer.sampleRate, 24000);
   elements.stop.click();
   assert.equal(elements.start.disabled, true);
   assert.equal(elements.stop.disabled, true);
   assert.equal(elements["microphone-level"].value, 0);
   assert.equal(audio.streams[0].getTracks()[0].stops, 1);
+  assert.equal(audio.contexts[0].playbackSources[0].stops, 1);
+  assert.deepEqual(audio.contexts[0].stopCountsAtClose, [1], "cancel speech before closing the audio context");
   sockets[0].serverClose();
   assert.equal(elements.start.disabled, false);
   assert.equal(elements.stop.disabled, true);
   assert.equal(elements["session-status"].textContent, "Disconnected");
+  elements.start.click();
+  sockets[1].open();
+  sockets[1].ready();
+  await new Promise((resolve) => setImmediate(resolve));
+  sockets[0].emit("message", { data: new ArrayBuffer(FRAME_BYTES) });
+  assert.equal(audio.contexts[1].playbackSources.length, 0, "the old session cannot speak after restart");
+  sockets[1].emit("message", { data: new ArrayBuffer(FRAME_BYTES) });
+  assert.equal(audio.contexts[1].playbackSources.length, 1);
+  elements.stop.click();
+  sockets[1].serverClose();
+  assert.ok(audio.contexts.every((context) => context.closes === 1));
 });

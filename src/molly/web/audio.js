@@ -21,6 +21,10 @@ export class MicrophoneCapture {
     this.resources = null;
   }
 
+  get context() {
+    return this.resources?.context ?? null;
+  }
+
   prepare() {
     // Called directly from the Start click, so the browser can resume Web Audio.
     this.stop();

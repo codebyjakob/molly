@@ -6,6 +6,7 @@ export class VoiceSession {
     pageURL,
     onChange,
     onText = () => {},
+    onAudio = () => {},
     makeSocket = (url) => new WebSocket(url),
     timeoutMs = 120000,
     closeTimeoutMs = 5000,
@@ -15,6 +16,7 @@ export class VoiceSession {
     this.url = url.href;
     this.onChange = onChange;
     this.onText = onText;
+    this.onAudio = onAudio;
     this.makeSocket = makeSocket;
     this.timeoutMs = timeoutMs;
     this.closeTimeoutMs = closeTimeoutMs;
@@ -65,7 +67,12 @@ export class VoiceSession {
     });
 
     socket.addEventListener("message", (event) => {
-      if (!isCurrent() || this.state === "stopping" || typeof event.data !== "string") return;
+      if (!isCurrent() || this.state === "stopping") return;
+      if (event.data instanceof ArrayBuffer) {
+        if (this.state === "ready") this.onAudio(event.data);
+        return;
+      }
+      if (typeof event.data !== "string") return;
       let message;
       try {
         message = JSON.parse(event.data);

@@ -17,6 +17,20 @@ export function encodePCM(samples) {
   return pcm;
 }
 
+export function decodePCM(pcm) {
+  if (!(pcm instanceof ArrayBuffer) || pcm.byteLength !== FRAME_BYTES) {
+    throw new Error("Invalid audio frame size");
+  }
+  const samples = new Float32Array(FRAME_SIZE);
+  const view = new DataView(pcm);
+  for (let i = 0; i < samples.length; i++) {
+    const sample = view.getFloat32(i * 4, true);
+    if (!Number.isFinite(sample)) throw new Error("Invalid audio sample");
+    samples[i] = clampSample(sample);
+  }
+  return samples;
+}
+
 export function microphoneLevel(samples) {
   let energy = 0;
   for (const sample of samples) energy += sample * sample;

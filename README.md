@@ -78,12 +78,14 @@ web = create_app(
 `GET /health` and displays server availability. Start unlocks Web Audio, opens `/ws/audio`,
 and waits for the backend's `ready` message before requesting microphone permission. Once
 permission is granted, the page shows Listening and a live microphone level meter, streams
-audio to the model, and displays incremental assistant text. Speaker playback is the next
-step. The browser requests automatic gain control, noise suppression and echo cancellation
-off to preserve voice characteristics; browser and device support can vary. Use headphones.
+audio to the model, plays its replies, and displays incremental assistant text. Microphone
+capture continues while the agent speaks. The browser requests automatic gain control,
+noise suppression and echo cancellation off to preserve voice characteristics; browser
+and device support can vary. Use headphones.
 
-Stop releases the microphone and audio context and closes the connection; it also works
-while connecting, preparing or waiting for microphone permission. A permission response
+Stop cancels playing and scheduled speech, releases the microphone and audio context, and
+closes the connection; it also works while connecting, preparing or waiting for microphone
+permission. A permission response
 that arrives after Stop has its stream released immediately. The page reports busy sessions,
 connection errors, microphone failures and preparation timeouts. Opening the page does not
 open a voice session or request microphone permission.
@@ -116,15 +118,25 @@ float32. The meter uses those samples' RMS level on a visual -60 to 0 dBFS scale
 sent continuously. Excessive unsent audio ends the session with a retry message, rather
 than allowing an increasing delay. Capture never routes microphone audio to the speakers.
 
+`session.js` routes binary replies to `playback.js`. The playback queue decodes each
+little-endian float32 frame, creates a mono 24 kHz `AudioBuffer`, and schedules it on the
+same audio context used by capture. It starts with 160 ms of buffering and schedules each
+80 ms frame directly after the preceding one. An underrun starts a fresh short buffer;
+more than one second of queued audio ends the session with a retry message. Web Audio
+converts the 24 kHz buffer to the output device's rate. Stop cancels all active and future
+sources before closing the context, and old-session audio is ignored. A suspended audio
+context or invalid frame ends the session cleanly so stale audio cannot resume later.
+
 Run the dependency-free JavaScript checks with:
 
 ```bash
-node --test tests/test_web_audio.mjs tests/test_web_capture.mjs tests/test_web_session.mjs
+node --test tests/test_web_*.mjs
 ```
 
 The tests use fake chats, sockets and browser audio devices; they do not download models,
 use a GPU or ask for microphone permission. They cover sample rates and anti-aliasing,
-frame encoding, worklet buffer transfer, late permission results, cleanup and page wiring.
+frame encoding, worklet buffer transfer, late permission results, playback scheduling and
+underruns, queue limits, cleanup and page wiring.
 
 ## Speaker-aware fine-tuning
 

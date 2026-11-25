@@ -19,7 +19,10 @@ export function fakeAudio() {
       this.state = "suspended";
       this.closes = 0;
       this.sampleRate = 48000;
+      this.currentTime = 0;
       this.sources = [];
+      this.buffers = [];
+      this.playbackSources = [];
       this.audioWorklet = { addModule: (url) => {
         this.moduleURL = url;
         return audio.moduleReady;
@@ -27,7 +30,34 @@ export function fakeAudio() {
       audio.contexts.push(this);
     }
     resume() { this.state = "running"; return Promise.resolve(); }
-    close() { this.state = "closed"; this.closes++; return Promise.resolve(); }
+    close() {
+      this.stopCountsAtClose = this.playbackSources.map((source) => source.stops);
+      this.state = "closed";
+      this.closes++;
+      return Promise.resolve();
+    }
+    createBuffer(channels, length, sampleRate) {
+      const data = Array.from({ length: channels }, () => new Float32Array(length));
+      const buffer = {
+        length, sampleRate, numberOfChannels: channels, duration: length / sampleRate,
+        copyToChannel(samples, channel) { data[channel].set(samples); },
+        getChannelData(channel) { return data[channel]; },
+      };
+      this.buffers.push(buffer);
+      return buffer;
+    }
+    createBufferSource() {
+      const source = {
+        stops: 0, disconnects: 0, onended: null,
+        connect(destination) { this.destination = destination; },
+        start(when) { this.when = when; },
+        stop() { this.stops++; },
+        disconnect() { this.disconnects++; },
+        end() { this.onended?.(); },
+      };
+      this.playbackSources.push(source);
+      return source;
+    }
     createMediaStreamSource(stream) {
       const source = {
         stream, disconnects: 0,

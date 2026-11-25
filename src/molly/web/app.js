@@ -1,5 +1,6 @@
 import { VoiceSession } from "./session.js";
 import { MicrophoneCapture, microphoneError } from "./audio.js";
+import { PlaybackQueue } from "./playback.js";
 
 // HTTP availability and the conversation connection have separate indicators.
 const status = document.querySelector("#server-status");
@@ -14,12 +15,13 @@ const microphoneStatus = document.querySelector("#microphone-status");
 const transcript = document.querySelector("#transcript");
 
 let capture = null;
+let playback = null;
 let micState = "off";
 let hasText = false;
 let lastSession = { state: "disconnected", message: "" };
 
 const states = {
-  disconnected: ["Disconnected", "Start to connect and enable your microphone. Use headphones; audio playback is coming next."],
+  disconnected: ["Disconnected", "Start to connect and enable your microphone. Use headphones for a clear conversation."],
   connecting: ["Connecting…", "Opening a connection to the voice server. You can stop at any time."],
   preparing: ["Preparing conversation…", "The model is preparing a fresh conversation. You can stop at any time."],
   ready: ["Session ready", "Starting microphone capture…"],
@@ -39,13 +41,17 @@ function showSession({ state, message }) {
     sessionDetail.textContent = "Allow access in your browser, or press Stop to cancel this session.";
   } else if (state === "ready" && micState === "active") {
     sessionStatus.textContent = "Listening";
-    sessionDetail.textContent = "Your audio is being sent to Molly. Replies appear below; audio playback is coming next.";
+    sessionDetail.textContent = "Speak naturally and listen to Molly’s replies. You can interrupt or press Stop at any time.";
   }
 }
 
 function onSessionChange(change) {
   lastSession = change;
   if (!["connecting", "preparing", "ready"].includes(change.state)) {
+    // Cancel playing and scheduled speech before closing the shared audio context.
+    const previousPlayback = playback;
+    playback = null;
+    previousPlayback?.stop();
     const previous = capture;
     capture = null;
     previous?.stop();
@@ -67,7 +73,12 @@ function appendText(text) {
   transcript.textContent += text;
 }
 
-const session = new VoiceSession({ pageURL: window.location.href, onChange: onSessionChange, onText: appendText });
+const session = new VoiceSession({
+  pageURL: window.location.href,
+  onChange: onSessionChange,
+  onText: appendText,
+  onAudio: (pcm) => playback?.enqueue(pcm),
+});
 
 async function startConversation() {
   if (capture || session.socket) return;
@@ -96,6 +107,9 @@ async function startConversation() {
   try {
     // Start Web Audio inside the click; microphone permission waits for server ready.
     const prepared = current.prepare();
+    playback = new PlaybackQueue(current.context, {
+      onError: (message) => { if (capture === current) session.finish("error", message); },
+    });
     session.start();
     await prepared;
   } catch (error) {

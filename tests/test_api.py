@@ -55,7 +55,7 @@ def test_page_and_static_assets():
         assert page.status_code == 200
         assert page.headers["content-type"].startswith("text/html")
         assert 'src="/static/app.js"' in page.text
-        for name in ("app.js", "session.js", "audio.js", "audio-utils.js", "capture-worklet.js"):
+        for name in ("app.js", "session.js", "audio.js", "audio-utils.js", "capture-worklet.js", "playback.js"):
             script = client.get(f"/static/{name}")
             assert script.status_code == 200 and "javascript" in script.headers["content-type"], name
         assert client.get("/health").json() == {"status": "ok"}
