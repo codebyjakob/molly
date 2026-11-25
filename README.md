@@ -71,8 +71,11 @@ web = create_app(chat, voice="/path/to/NATF2.pt", role="You enjoy having a good 
 ```
 
 `GET /` serves the basic demo page, and `/static/` serves its JavaScript. The page checks
-`GET /health` and displays server availability. Start/Stop are disabled until microphone
-capture and playback are connected; opening the page does not open a voice session.
+`GET /health` and displays server availability. Start opens `/ws/audio`, shows Connecting
+and Preparing, then waits for the backend's `ready` message before showing Session ready.
+Stop closes the connection; it also works while connecting or preparing. The page reports
+busy sessions, connection errors and preparation timeouts, and permits a fresh Start after
+the connection closes. Opening the page does not open a voice session.
 
 Run `modal serve modal_app.py` from the repository root, then open the `voice_api` URL
 printed by Modal (at `/`). The existing Modal image includes the page and JavaScript
@@ -92,8 +95,10 @@ WebSocket and waits for the JSON `ready` message, which specifies `sample_rate: 
   resets the model state, and disconnect cleanup stops the codec. Model work runs on one
   dedicated thread so HTTP requests remain responsive.
 
-Microphone capture and audio playback are the next steps. The tests use a fake chat;
-they do not download models or use a GPU.
+The connection lifecycle is in `src/molly/web/session.js`; `app.js` connects it to the UI.
+Run its dependency-free JavaScript checks with `node --test tests/test_web_session.mjs`.
+Microphone capture and audio playback are the next steps. The tests use fake chats and
+sockets; they do not download models, use a GPU or ask for microphone permission.
 
 ## Speaker-aware fine-tuning
 

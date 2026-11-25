@@ -1,0 +1,234 @@
+// Run with: node --test tests/test_web_session.mjs (no packages or GPU needed).
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { VoiceSession } from "../src/molly/web/session.js";
+
+class FakeSocket {
+  constructor(url) {
+    this.url = url;
+    this.readyState = 0;
+    this.handlers = new Map();
+    this.closes = [];
+  }
+  addEventListener(type, handler) {
+    const handlers = this.handlers.get(type) || [];
+    handlers.push(handler);
+    this.handlers.set(type, handlers);
+  }
+  emit(type, event = {}) {
+    for (const handler of this.handlers.get(type) || []) handler(event);
+  }
+  open() {
+    this.readyState = 1;
+    this.emit("open");
+  }
+  ready() {
+    this.emit("message", { data: JSON.stringify({ type: "ready" }) });
+  }
+  close(code, reason) {
+    this.readyState = 2;
+    this.closes.push({ code, reason });
+  }
+  serverClose(code = 1000) {
+    this.readyState = 3;
+    this.emit("close", { code });
+  }
+}
+
+function setup(t, pageURL = "https://demo.example/") {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const sockets = [], changes = [];
+  const session = new VoiceSession({
+    pageURL,
+    onChange: (change) => changes.push(change),
+    makeSocket: (url) => {
+      const socket = new FakeSocket(url);
+      sockets.push(socket);
+      return socket;
+    },
+  });
+  t.after(() => session.dispose());
+  return { session, sockets, changes };
+}
+
+test("Start waits for the server ready message; duplicate Start is ignored", (t) => {
+  const { session, sockets, changes } = setup(t);
+  session.start();
+  session.start();
+  assert.equal(sockets.length, 1);
+  assert.equal(sockets[0].url, "wss://demo.example/ws/audio");
+  assert.equal(session.state, "connecting");
+  sockets[0].open();
+  assert.equal(session.state, "preparing");
+  sockets[0].ready();
+  assert.equal(session.state, "ready");
+  t.mock.timers.tick(120000);
+  assert.equal(session.state, "ready", "ready clears the preparation timeout");
+  assert.deepEqual(changes.map(({ state }) => state), ["disconnected", "connecting", "preparing", "ready"]);
+});
+
+test("localhost uses an unencrypted WebSocket on the same port", (t) => {
+  const { session, sockets } = setup(t, "http://localhost:8000/?ignored=true#fragment");
+  session.start();
+  assert.equal(sockets[0].url, "ws://localhost:8000/ws/audio");
+});
+
+for (const phase of ["connecting", "preparing", "ready"]) {
+  test(`Stop works during ${phase} and permits a fresh Start after close`, (t) => {
+    const { session, sockets } = setup(t);
+    session.start();
+    const first = sockets[0];
+    if (phase !== "connecting") first.open();
+    if (phase === "ready") first.ready();
+    session.stop();
+    session.stop();
+    session.start();
+    assert.equal(session.state, "stopping");
+    assert.equal(first.closes.length, 1);
+    assert.equal(sockets.length, 1, "no replacement socket while closing");
+    first.emit("error"); // browsers may report an error when aborting a handshake
+    first.ready();
+    assert.equal(session.state, "stopping");
+    first.serverClose(1006);
+    assert.equal(session.state, "disconnected");
+    session.start();
+    sockets[1].open();
+    first.ready();
+    first.emit("error");
+    first.serverClose(1011);
+    assert.equal(session.state, "preparing", "stale events cannot affect the new session");
+    sockets[1].ready();
+    assert.equal(session.state, "ready");
+  });
+}
+
+for (const [code, message] of [[1013, /another conversation/i], [1011, /failed on the server/i], [1006, /unexpectedly/i]]) {
+  test(`server close ${code} reports a useful error and allows retry`, (t) => {
+    const { session, sockets, changes } = setup(t);
+    session.start();
+    sockets[0].open();
+    sockets[0].serverClose(code);
+    assert.equal(session.state, "error");
+    assert.match(changes.at(-1).message, message);
+    session.start();
+    assert.equal(sockets.length, 2);
+  });
+}
+
+test("network errors are recoverable and late ready messages are ignored", (t) => {
+  const { session, sockets } = setup(t);
+  session.start();
+  sockets[0].emit("error");
+  assert.equal(session.state, "error");
+  sockets[0].open();
+  sockets[0].ready();
+  assert.equal(session.state, "error");
+  session.start();
+  assert.equal(sockets.length, 2);
+});
+
+for (const opened of [false, true]) {
+  test(`timeout covers ${opened ? "model preparation" : "connection establishment"}`, (t) => {
+    const { session, sockets } = setup(t);
+    session.start();
+    if (opened) sockets[0].open();
+    t.mock.timers.tick(120000);
+    assert.equal(session.state, "error");
+    assert.equal(sockets[0].closes.length, 1);
+    sockets[0].ready();
+    assert.equal(session.state, "error");
+  });
+}
+
+test("a missing close event cannot leave the UI stuck in Stopping", (t) => {
+  const { session, sockets } = setup(t);
+  session.start();
+  session.stop();
+  t.mock.timers.tick(5000);
+  assert.equal(session.state, "error");
+  session.start();
+  assert.equal(sockets.length, 2);
+});
+
+test("malformed initialization responses close the socket and allow retry", (t) => {
+  const { session, sockets } = setup(t);
+  session.start();
+  sockets[0].open();
+  sockets[0].emit("message", { data: "not JSON" });
+  assert.equal(session.state, "error");
+  assert.equal(sockets[0].closes.length, 1);
+});
+
+test("socket construction failures leave Start available", () => {
+  const changes = [];
+  const session = new VoiceSession({
+    pageURL: "https://demo.example/",
+    onChange: (change) => changes.push(change),
+    makeSocket: () => { throw new Error("connection unavailable"); },
+  });
+  session.start();
+  assert.equal(session.state, "error");
+  assert.equal(session.socket, null);
+  assert.match(changes.at(-1).message, /could not open/i);
+});
+
+test("leaving the page closes the socket and cancels pending timeouts", (t) => {
+  const { session, sockets } = setup(t);
+  session.start();
+  session.dispose();
+  assert.equal(sockets[0].closes.length, 1);
+  t.mock.timers.tick(120000);
+  sockets[0].open();
+  sockets[0].ready();
+  assert.equal(session.state, "disconnected");
+});
+
+test("the page buttons and separate status labels follow the session lifecycle", async (t) => {
+  class Element extends EventTarget {
+    disabled = false;
+    dataset = {};
+    textContent = "";
+    click() { if (!this.disabled) this.dispatchEvent(new Event("click")); }
+  }
+  const ids = ["server-status", "server-detail", "check-server", "start", "stop", "session-status", "session-detail"];
+  const elements = Object.fromEntries(ids.map((id) => [id, new Element()]));
+  const page = new EventTarget();
+  page.location = { href: "https://demo.example/" };
+  const previous = Object.fromEntries(["document", "window", "WebSocket", "fetch"].map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  const sockets = [];
+  globalThis.document = { querySelector: (selector) => elements[selector.slice(1)] };
+  globalThis.window = page;
+  globalThis.WebSocket = class extends FakeSocket {
+    constructor(url) { super(url); sockets.push(this); }
+  };
+  globalThis.fetch = async () => ({ ok: true, json: async () => ({ status: "ok" }) });
+  t.after(() => {
+    page.dispatchEvent(new Event("pagehide"));
+    for (const [key, descriptor] of Object.entries(previous)) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else delete globalThis[key];
+    }
+  });
+
+  await import("../src/molly/web/app.js");
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(elements.start.disabled, false);
+  assert.equal(elements.stop.disabled, true);
+  assert.equal(elements["server-status"].textContent, "Server available");
+  elements.start.click();
+  assert.equal(elements.start.disabled, true);
+  assert.equal(elements.stop.disabled, false);
+  assert.equal(elements["session-status"].textContent, "Connecting…");
+  sockets[0].open();
+  assert.equal(elements["session-status"].textContent, "Preparing conversation…");
+  sockets[0].ready();
+  assert.equal(elements["session-status"].textContent, "Session ready");
+  assert.equal(elements["server-status"].textContent, "Server available");
+  elements.stop.click();
+  assert.equal(elements.start.disabled, true);
+  assert.equal(elements.stop.disabled, true);
+  sockets[0].serverClose();
+  assert.equal(elements.start.disabled, false);
+  assert.equal(elements.stop.disabled, true);
+  assert.equal(elements["session-status"].textContent, "Disconnected");
+});

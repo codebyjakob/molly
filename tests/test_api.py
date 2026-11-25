@@ -57,6 +57,8 @@ def test_page_and_static_assets():
         assert 'src="/static/app.js"' in page.text
         script = client.get("/static/app.js")
         assert script.status_code == 200 and "javascript" in script.headers["content-type"]
+        session_script = client.get("/static/session.js")
+        assert session_script.status_code == 200 and "javascript" in session_script.headers["content-type"]
         assert client.get("/health").json() == {"status": "ok"}
     assert not chat.starts and chat.stops == 0
 

@@ -41,8 +41,9 @@
       .brand { margin: 0; font-size: 18px; font-weight: 650; letter-spacing: -0.04em; }
       .status { display: inline-flex; align-items: center; gap: 8px; color: var(--muted); font-size: 14px; }
       .status::before { content: ""; width: 8px; height: 8px; flex-shrink: 0; border-radius: 50%; background: currentColor; }
-      .status[data-state="available"] { color: var(--accent); }
-      .status[data-state="unavailable"] { color: var(--error); }
+      .status[data-state="available"], .status[data-state="ready"] { color: var(--accent); }
+      .status[data-state="unavailable"], .status[data-state="error"] { color: var(--error); }
+      .session-status { margin: 20px 0 0; }
       h1 { margin: 52px 0 12px; font-size: clamp(30px, 6vw, 44px); line-height: 1.15; letter-spacing: -0.045em; font-weight: 600; }
       .intro { max-width: 520px; margin: 0; line-height: 1.7; color: var(--muted); }
       .panel { margin-top: 32px; padding: 28px; border: 1px solid var(--border); border-radius: 16px; background: var(--surface); }
@@ -77,20 +78,21 @@
       </header>
 
       <h1>Your voice, in conversation.</h1>
-      <p class="intro">A simple space to talk with Molly. The demo page is ready; live voice controls are coming next.</p>
+      <p class="intro">Connect to Molly and prepare a conversation. Live microphone capture and audio playback are coming next.</p>
 
       <section class="panel" aria-label="Voice controls">
         <div class="controls">
-          <button id="start" type="button" disabled aria-describedby="voice-hint">Start conversation</button>
-          <button id="stop" type="button" disabled aria-describedby="voice-hint">Stop</button>
+          <button id="start" type="button" disabled aria-describedby="session-status session-detail">Start conversation</button>
+          <button id="stop" type="button" disabled aria-describedby="session-status session-detail">Stop</button>
         </div>
-        <p id="voice-hint" class="hint">Microphone capture and audio playback are not connected yet.</p>
+        <p id="session-status" class="status session-status" data-state="disconnected" role="status" aria-live="polite">Disconnected</p>
+        <p id="session-detail" class="hint">Start to prepare a conversation. Microphone capture and playback are coming next.</p>
       </section>
 
       <section class="panel" aria-labelledby="conversation-heading">
         <h2 id="conversation-heading">Conversation</h2>
         <div id="transcript" class="empty" role="log" aria-live="polite" aria-label="Assistant transcript">
-          <p>No conversation yet</p>
+          <p>No messages yet</p>
           <p>When voice chat is connected, Molly’s words will appear here.</p>
         </div>
       </section>
