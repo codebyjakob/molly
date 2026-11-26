@@ -1,10 +1,10 @@
-"""Serve the browser voice demo on a Modal H100.
+"""Serve the browser voice demo on Modal.
 
 Run `modal serve modal_voice.py` from the repository root for development, or
 `modal deploy modal_voice.py` to deploy. Open the printed `voice_api` URL at `/`;
 the browser streams audio over `/ws/audio`.
 
-Set `MODEL` to `base`, `mimi`, `ecapa`, or `custom`; see `MODELS` for checkpoint paths
+Set `MODEL` to `base`, `mimi`, `ecapa`, `redimnet2`, or `custom`; see `MODELS` for checkpoint paths
 inside the shared `molly` volume. Adapter options require a trained checkpoint.
 """
 
@@ -14,11 +14,12 @@ from modal_runtime import HF, WORK, image
 
 app = modal.App("molly-voice")
 
-MODEL = "base"
+MODEL = "redimnet2"
 MODELS = {
     "base": {},
     "mimi": {"adapter": "/work/runs/speaker/adapter.safetensors"},
     "ecapa": {"adapter": "/work/runs/ecapa/adapter.safetensors"},
+    "redimnet2": {"adapter": "/work/runs/redimnet2/adapter.safetensors"},
     "custom": {"lm": "/work/runs/full/model.safetensors"},
 }
 VOICE = "NATF2.pt"
@@ -27,7 +28,7 @@ ROLE = "You are a wise and friendly teacher. Answer questions or provide advice 
 
 @app.function(
     image=image,
-    gpu="H100",
+    gpu="L4",
     cpu=8,
     memory=32768,
     timeout=2 * 3600,
@@ -41,7 +42,7 @@ ROLE = "You are a wise and friendly teacher. Answer questions or provide advice 
 @modal.concurrent(max_inputs=8)
 @modal.asgi_app(label="voice")
 def voice_api():
-    """Serve `molly.api.create_app` for `MODEL` (`base`, `mimi`, `ecapa`, or `custom`).
+    """Serve `molly.api.create_app` for `MODEL` (`base`, `mimi`, `ecapa`, `redimnet2`, or `custom`).
 
     `modal serve` / `modal deploy` prints the endpoint URL; the browser connects to `/ws/audio`.
     """
@@ -57,7 +58,7 @@ def voice_api():
 
     spec = MODELS[MODEL]
     repo = spec.get("repo", PERSONAPLEX_REPO)
-    lm = load_inference_lm(spec.get("lm", repo), device="cuda", adapter=spec.get("adapter"))
+    lm = load_inference_lm(spec.get("lm", repo), device="cuda", quant=False, adapter=spec.get("adapter"))
     mimi = load_mimi(repo, device="cuda")
     tokenizer = load_text_tokenizer(repo)
     chat = DuplexChat(lm, mimi, tokenizer)
