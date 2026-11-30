@@ -129,8 +129,11 @@ than allowing an increasing delay. Capture never routes microphone audio to the 
 `session.js` routes binary replies to `playback.js`. The playback queue decodes each
 little-endian float32 frame, creates a mono 24 kHz `AudioBuffer`, and schedules it on the
 same audio context used by capture. It starts with 160 ms of buffering and schedules each
-80 ms frame directly after the preceding one. An underrun starts a fresh short buffer;
-more than one second of queued audio ends the session with a retry message. Web Audio
+80 ms frame directly after the preceding one. An underrun starts a fresh short buffer.
+If scheduling a frame would put playback more than one second ahead, the queue skips
+speech that has not started yet and buffers the newest received audio, letting any playing
+frame finish. This can skip words during a network stall, but keeps the conversation running
+with bounded playback delay. Web Audio
 converts the 24 kHz buffer to the output device's rate. Stop cancels all active and future
 sources before closing the context, and old-session audio is ignored. A suspended audio
 context or invalid frame ends the session cleanly so stale audio cannot resume later.

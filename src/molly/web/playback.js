@@ -4,7 +4,7 @@ export class PlaybackQueue {
   constructor(context, { bufferSeconds = 0.16, maxQueueSeconds = 1, onError = () => {} } = {}) {
     Object.assign(this, { context, bufferSeconds, maxQueueSeconds, onError });
     this.nextStartTime = null;
-    this.sources = new Set();
+    this.sources = new Map();
     this.stopped = false;
   }
 
@@ -23,11 +23,11 @@ export class PlaybackQueue {
     const now = this.context.currentTime;
     const duration = samples.length / SAMPLE_RATE;
     // Only add the jitter buffer initially or after playback actually runs out.
-    const startAt = this.nextStartTime === null || this.nextStartTime <= now
+    let startAt = this.nextStartTime === null || this.nextStartTime <= now
       ? now + this.bufferSeconds
       : this.nextStartTime;
     if (startAt + duration - now > this.maxQueueSeconds) {
-      return this.fail("Audio playback is falling behind. Please try Start again.");
+      startAt = this.recover(now);
     }
 
     let source;
@@ -38,12 +38,9 @@ export class PlaybackQueue {
       source = this.context.createBufferSource();
       source.buffer = buffer;
       source.connect(this.context.destination);
-      source.onended = () => {
-        source.disconnect();
-        this.sources.delete(source);
-      };
+      source.onended = () => this.release(source);
       source.start(startAt);
-      this.sources.add(source);
+      this.sources.set(source, { start: startAt, end: startAt + duration });
       this.nextStartTime = startAt + duration;
       return true;
     } catch {
@@ -55,6 +52,30 @@ export class PlaybackQueue {
     }
   }
 
+  recover(now) {
+    let startAt = now + this.bufferSeconds;
+    for (const [source, { start, end }] of this.sources) {
+      if (start <= now && end > now) {
+        // Finish the audible frame, but skip speech that has not started yet.
+        startAt = Math.max(startAt, end);
+      } else {
+        this.release(source, end > now);
+      }
+    }
+    this.nextStartTime = startAt;
+    return startAt;
+  }
+
+  release(source, cancel = false) {
+    source.onended = null;
+    if (cancel) {
+      // stop() also cancels sources scheduled to begin in the future.
+      try { source.stop(); } catch { /* The browser may have already ended it. */ }
+    }
+    source.disconnect();
+    this.sources.delete(source);
+  }
+
   fail(message) {
     this.stop();
     this.onError(message);
@@ -64,13 +85,7 @@ export class PlaybackQueue {
   stop() {
     if (this.stopped) return;
     this.stopped = true;
-    for (const source of this.sources) {
-      source.onended = null;
-      // stop() also cancels sources scheduled to begin in the future.
-      try { source.stop(); } catch { /* The browser may have already ended it. */ }
-      source.disconnect();
-    }
-    this.sources.clear();
+    for (const source of this.sources.keys()) this.release(source, true);
     this.nextStartTime = null;
   }
 }

@@ -8,12 +8,12 @@ import { fakeAudio } from "./web_audio_fakes.mjs";
 const silence = () => new ArrayBuffer(FRAME_BYTES);
 const closeTo = (actual, expected) => assert.ok(Math.abs(actual - expected) < 1e-8, `${actual} != ${expected}`);
 
-function setup(t) {
+function setup(t, options = {}) {
   const audio = fakeAudio();
   const context = new audio.Context();
   context.state = "running";
   const errors = [];
-  const playback = new PlaybackQueue(context, { onError: (message) => errors.push(message) });
+  const playback = new PlaybackQueue(context, { ...options, onError: (message) => errors.push(message) });
   t.after(() => playback.stop());
   return { context, playback, errors };
 }
@@ -78,15 +78,90 @@ test("Stop cancels both playing and future sources, and late frames stay silent"
   assert.equal(context.closes, 0, "the capture owner closes the shared context");
 });
 
-test("excessive queued audio stops playback and reports a recoverable error", (t) => {
+test("a steady stream recovers from an 880 ms stall and an eleven-frame burst", (t) => {
   const { context, playback, errors } = setup(t);
-  let accepted = 0;
-  while (playback.enqueue(silence())) accepted++;
-  assert.ok(accepted > 0 && accepted < 13);
-  assert.match(errors[0], /falling behind/i);
-  assert.ok(context.playbackSources.every((source) => source.stops === 1));
+  for (let i = 0; i < 38; i++) {
+    context.currentTime = i * 0.08;
+    assert.equal(playback.enqueue(silence()), true);
+    for (const source of context.playbackSources) {
+      if (source.onended && source.when + source.buffer.duration <= context.currentTime) source.end();
+    }
+  }
+  context.currentTime += 0.88;
+  const burstStart = context.playbackSources.length;
+  for (let i = 0; i < 11; i++) {
+    assert.equal(playback.enqueue(encodePCM(new Float32Array(FRAME_SIZE).fill(i / 16))), true);
+  }
+  const burst = context.playbackSources.slice(burstStart);
+  assert.ok(burst.slice(0, -1).every((source) => source.stops === 1 && source.disconnects === 1));
+  const newest = burst.at(-1);
+  assert.equal(newest.stops, 0);
+  assert.equal(newest.buffer.getChannelData(0)[0], 10 / 16);
+  closeTo(newest.when, context.currentTime + 0.16);
+  assert.ok(playback.nextStartTime - context.currentTime <= 1);
+  assert.equal(playback.sources.size, 1, "finished and cancelled sources are released");
+  context.currentTime += 0.08;
+  assert.equal(playback.enqueue(silence()), true);
+  closeTo(context.playbackSources.at(-1).when, newest.when + 0.08);
+  assert.equal(playback.stopped, false);
+  assert.deepEqual(errors, []);
+});
+
+test("recovery preserves the playing frame and Stop cancels the recovered queue", (t) => {
+  const { context, playback, errors } = setup(t);
+  for (let i = 0; i < 10; i++) playback.enqueue(silence());
+  const [playing, ...stale] = context.playbackSources;
+  context.currentTime = 0.2; // The first frame plays from 0.16 to 0.24.
+  for (let i = 0; i < 4; i++) assert.equal(playback.enqueue(silence()), true);
+  assert.equal(playing.stops, 0);
+  assert.equal(playing.disconnects, 0);
+  assert.ok(stale.every((source) => source.stops === 1 && source.disconnects === 1));
+  assert.equal(context.closes, 0);
+  assert.deepEqual(errors, []);
+  playing.end();
+  assert.equal(playing.disconnects, 1);
+  playback.stop();
+  playback.stop();
+  assert.equal(playing.stops, 0, "the completed frame is not stopped again");
+  assert.ok(context.playbackSources.slice(1).every((source) => source.stops === 1 && source.disconnects === 1));
+  assert.equal(playback.sources.size, 0);
   assert.equal(playback.enqueue(silence()), false);
-  assert.equal(errors.length, 1);
+});
+
+test("recovery waits for the playing frame even with a shorter jitter buffer", (t) => {
+  const { context, playback, errors } = setup(t, { bufferSeconds: 0.01, maxQueueSeconds: 0.2 });
+  playback.enqueue(silence());
+  playback.enqueue(silence());
+  context.currentTime = 0.02;
+  assert.equal(playback.enqueue(silence()), true);
+  const [playing, stale, newest] = context.playbackSources;
+  assert.equal(playing.stops, 0);
+  assert.equal(stale.stops, 1);
+  closeTo(newest.when, playing.when + playing.buffer.duration);
+  assert.ok(playback.nextStartTime - context.currentTime <= 0.2);
+  assert.deepEqual(errors, []);
+  playback.stop();
+  assert.ok(context.playbackSources.every((source) => source.stops === 1 && source.disconnects === 1));
+  assert.equal(playback.enqueue(silence()), false);
+});
+
+test("repeated overflows keep playback bounded and accept later audio", (t) => {
+  const { context, playback, errors } = setup(t);
+  for (let stall = 0; stall < 3; stall++) {
+    context.currentTime += 2;
+    for (const source of context.playbackSources) {
+      if (source.onended && source.when + source.buffer.duration <= context.currentTime) source.end();
+    }
+    for (let i = 0; i < 35; i++) {
+      assert.equal(playback.enqueue(silence()), true);
+      assert.ok(playback.nextStartTime - context.currentTime <= 1);
+      assert.ok(playback.sources.size <= 10);
+    }
+  }
+  assert.equal(playback.stopped, false);
+  assert.deepEqual(errors, []);
+  assert.ok(context.playbackSources.some((source) => source.stops === 1));
+  assert.equal(context.playbackSources.at(-1).stops, 0);
 });
 
 for (const invalid of [() => new ArrayBuffer(3), () => encodePCM([]), () => {

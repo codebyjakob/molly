@@ -289,13 +289,33 @@ test("the page buttons and separate status labels follow the session lifecycle",
   sockets[0].emit("message", { data: new ArrayBuffer(FRAME_BYTES) });
   assert.equal(audio.contexts[0].playbackSources.length, 1);
   assert.equal(audio.contexts[0].playbackSources[0].buffer.sampleRate, 24000);
+  // A stalled downlink delivers a burst; recovery must leave capture and the socket live.
+  audio.contexts[0].currentTime = 0.88;
+  audio.contexts[0].playbackSources[0].end();
+  for (let i = 0; i < 11; i++) {
+    sockets[0].emit("message", { data: new ArrayBuffer(FRAME_BYTES) });
+  }
+  const burst = audio.contexts[0].playbackSources.slice(1);
+  assert.ok(burst.slice(0, -1).every((source) => source.stops === 1));
+  assert.equal(burst.at(-1).stops, 0);
+  assert.equal(elements["session-status"].textContent, "Listening");
+  assert.equal(elements.start.disabled, true);
+  assert.equal(elements.stop.disabled, false);
+  assert.equal(sockets[0].closes.length, 0);
+  assert.equal(audio.contexts[0].closes, 0);
+  assert.equal(audio.streams[0].getTracks()[0].stops, 0);
+  audio.nodes[0].frame(new ArrayBuffer(FRAME_BYTES), 0.5);
+  assert.equal(sockets[0].sent.length, 2, "microphone frames still reach the server after recovery");
+  sockets[0].emit("message", { data: JSON.stringify({ type: "text", text: " again" }) });
+  assert.equal(elements.transcript.textContent, "Hello again");
   elements.stop.click();
   assert.equal(elements.start.disabled, true);
   assert.equal(elements.stop.disabled, true);
   assert.equal(elements["microphone-level"].value, 0);
   assert.equal(audio.streams[0].getTracks()[0].stops, 1);
-  assert.equal(audio.contexts[0].playbackSources[0].stops, 1);
-  assert.deepEqual(audio.contexts[0].stopCountsAtClose, [1], "cancel speech before closing the audio context");
+  assert.equal(audio.contexts[0].playbackSources[0].stops, 0, "the completed frame is already released");
+  assert.deepEqual(audio.contexts[0].stopCountsAtClose, [0, ...Array(11).fill(1)],
+    "cancel recovered speech before closing the audio context");
   sockets[0].serverClose();
   assert.equal(elements.start.disabled, false);
   assert.equal(elements.stop.disabled, true);
