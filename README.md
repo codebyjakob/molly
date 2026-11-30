@@ -96,8 +96,10 @@ because it copies `src/`. The first page load can wait for the GPU model to load
 The Modal demo uses the released PersonaPlex base model and NVIDIA's assistant-role
 prompt above. Start a new session after changing `ROLE` so the new prompt is prefilled.
 
-`modal_voice.py` owns the browser deployment (`molly-voice`) and its `MODEL`, `MODELS`,
-`VOICE` and `ROLE` settings. Use `modal deploy modal_voice.py` for a persistent deployment.
+`modal_voice.py` owns the browser deployment (`molly-voice-<MOLLY_MODEL>`) and its `MOLLY_MODEL`,
+`MODELS`, `VOICE` and `ROLE` settings. `MOLLY_MODEL` defaults to `base`; select an adapter with
+`MOLLY_MODEL=redimnet2 modal serve modal_voice.py`. Unknown values are rejected at import time.
+Use `modal deploy modal_voice.py` for a persistent deployment.
 `modal_app.py` retains the batch-job app (`molly`), its command runner and optional judge;
 `modal run modal_app.py --cmd "..."` works as before. Both import the image and the same
 `molly` and `molly-hf` volumes from `modal_runtime.py`, which is explicitly included in

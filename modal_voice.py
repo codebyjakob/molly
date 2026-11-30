@@ -2,13 +2,13 @@
 
 Run from the repository root in separate terminals for development:
 
-    MODEL=base modal serve modal_voice.py
-    MODEL=redimnet2 modal serve modal_voice.py
+    MOLLY_MODEL=base modal serve modal_voice.py
+    MOLLY_MODEL=redimnet2 modal serve modal_voice.py
 
 Use `modal deploy` instead of `modal serve` to deploy. Open each printed `voice_api`
 URL at `/`; the browser streams audio over `/ws/audio`.
 
-The `MODEL` environment variable selects `base` (default), `mimi`, `ecapa`, `redimnet2`,
+The `MOLLY_MODEL` environment variable selects `base` (default), `mimi`, `ecapa`, `redimnet2`,
 or `custom`. Each model has its own app name and endpoint label. See `MODELS` for
 checkpoint paths inside the shared `molly` volume. Adapters require a trained checkpoint.
 """
@@ -19,8 +19,6 @@ import modal
 
 from modal_runtime import HF, WORK, make_image
 
-MODEL = os.environ.get("MODEL", "base")
-app = modal.App(f"molly-voice-{MODEL}")
 MODELS = {
     "base": {},
     "mimi": {"adapter": "/work/runs/speaker/adapter.safetensors"},
@@ -28,12 +26,17 @@ MODELS = {
     "redimnet2": {"adapter": "/work/runs/redimnet2/adapter.safetensors"},
     "custom": {"lm": "/work/runs/full/model.safetensors"},
 }
+MOLLY_MODEL = os.environ.get("MOLLY_MODEL", "base")
+if MOLLY_MODEL not in MODELS:
+    raise SystemExit(f"MOLLY_MODEL must be one of {', '.join(MODELS)}; got {MOLLY_MODEL!r}")
+
+app = modal.App(f"molly-voice-{MOLLY_MODEL}")
 VOICE = "NATF2.pt"
 ROLE = "You are a wise and friendly teacher. Answer questions or provide advice in a clear and engaging way."
 
 
 @app.function(
-    image=make_image({"MODEL": MODEL}),
+    image=make_image({"MOLLY_MODEL": MOLLY_MODEL}),
     gpu="H100",
     cpu=8,
     memory=32768,
@@ -46,9 +49,9 @@ ROLE = "You are a wise and friendly teacher. Answer questions or provide advice 
     scaledown_window=600,
 )
 @modal.concurrent(max_inputs=8)
-@modal.asgi_app(label=MODEL)
+@modal.asgi_app(label=MOLLY_MODEL)
 def voice_api():
-    """Serve `molly.api.create_app` for `MODEL` (`base`, `mimi`, `ecapa`, `redimnet2`, or `custom`).
+    """Serve `molly.api.create_app` for `MOLLY_MODEL` (`base`, `mimi`, `ecapa`, `redimnet2`, or `custom`).
 
     `modal serve` / `modal deploy` prints the endpoint URL; the browser connects to `/ws/audio`.
     """
@@ -62,7 +65,7 @@ def voice_api():
         personaplex_voices,
     )
 
-    spec = MODELS[MODEL]
+    spec = MODELS[MOLLY_MODEL]
     repo = spec.get("repo", PERSONAPLEX_REPO)
     lm = load_inference_lm(spec.get("lm", repo), device="cuda", quant=False, adapter=spec.get("adapter"))
     mimi = load_mimi(repo, device="cuda")
