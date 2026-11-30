@@ -22,7 +22,7 @@ from pathlib import Path
 
 import modal
 
-from modal_runtime import HF, WORK, image
+from modal_runtime import HF, WORK, make_image
 
 app = modal.App("molly")
 CLIPS = modal.Volume.from_name("molly-tears", create_if_missing=True)  # the TEARS clips/
@@ -43,7 +43,7 @@ def dotenv(path: str = ".env") -> dict[str, str]:
 
 
 @app.function(
-    image=image,
+    image=make_image(),
     gpu="H100",
     cpu=8,
     memory=32768,

@@ -1,20 +1,26 @@
 """Serve the browser voice demo on Modal.
 
-Run `modal serve modal_voice.py` from the repository root for development, or
-`modal deploy modal_voice.py` to deploy. Open the printed `voice_api` URL at `/`;
-the browser streams audio over `/ws/audio`.
+Run from the repository root in separate terminals for development:
 
-Set `MODEL` to `base`, `mimi`, `ecapa`, `redimnet2`, or `custom`; see `MODELS` for checkpoint paths
-inside the shared `molly` volume. Adapter options require a trained checkpoint.
+    MODEL=base modal serve modal_voice.py
+    MODEL=redimnet2 modal serve modal_voice.py
+
+Use `modal deploy` instead of `modal serve` to deploy. Open each printed `voice_api`
+URL at `/`; the browser streams audio over `/ws/audio`.
+
+The `MODEL` environment variable selects `base` (default), `mimi`, `ecapa`, `redimnet2`,
+or `custom`. Each model has its own app name and endpoint label. See `MODELS` for
+checkpoint paths inside the shared `molly` volume. Adapters require a trained checkpoint.
 """
+
+import os
 
 import modal
 
-from modal_runtime import HF, WORK, image
+from modal_runtime import HF, WORK, make_image
 
-app = modal.App("molly-voice")
-
-MODEL = "redimnet2"
+MODEL = os.environ.get("MODEL", "base")
+app = modal.App(f"molly-voice-{MODEL}")
 MODELS = {
     "base": {},
     "mimi": {"adapter": "/work/runs/speaker/adapter.safetensors"},
@@ -27,8 +33,8 @@ ROLE = "You are a wise and friendly teacher. Answer questions or provide advice 
 
 
 @app.function(
-    image=image,
-    gpu="L4",
+    image=make_image({"MODEL": MODEL}),
+    gpu="H100",
     cpu=8,
     memory=32768,
     timeout=2 * 3600,
@@ -40,7 +46,7 @@ ROLE = "You are a wise and friendly teacher. Answer questions or provide advice 
     scaledown_window=600,
 )
 @modal.concurrent(max_inputs=8)
-@modal.asgi_app(label="voice")
+@modal.asgi_app(label=MODEL)
 def voice_api():
     """Serve `molly.api.create_app` for `MODEL` (`base`, `mimi`, `ecapa`, `redimnet2`, or `custom`).
 
