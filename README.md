@@ -90,20 +90,47 @@ that arrives after Stop has its stream released immediately. The page reports bu
 connection errors, microphone failures and preparation timeouts. Opening the page does not
 open a voice session or request microphone permission.
 
-Run `modal serve modal_voice.py` from the repository root, then open the `voice_api` URL
-printed by Modal (at `/`). The existing Modal image includes the page and JavaScript
-because it copies `src/`. The first page load can wait for the GPU model to load.
-The Modal demo uses the released PersonaPlex base model and NVIDIA's assistant-role
-prompt above. Start a new session after changing `ROLE` so the new prompt is prefilled.
+Run from the repository root. For development, serve each model in a separate terminal:
 
-`modal_voice.py` owns the browser deployment (`molly-voice-<MOLLY_MODEL>`) and its `MOLLY_MODEL`,
-`MODELS`, `VOICE` and `ROLE` settings. `MOLLY_MODEL` defaults to `base`; select an adapter with
-`MOLLY_MODEL=redimnet2 modal serve modal_voice.py`. Unknown values are rejected at import time.
-Use `modal deploy modal_voice.py` for a persistent deployment.
+```bash
+MOLLY_MODEL=base modal serve modal_voice.py
+MOLLY_MODEL=redimnet2 modal serve modal_voice.py
+```
+
+Open the `voice_api` URL printed by each command (at `/`). The shared Modal image includes
+the page and JavaScript because it copies `src/`. The first page load can wait for the GPU
+model to load. Serving requires the `huggingface` Modal secret containing `HF_TOKEN` and
+access to the gated PersonaPlex repository.
+
+`modal_voice.py` owns the browser deployment and its `MOLLY_MODEL`, `MODELS`, `VOICE` and
+`ROLE` settings. `MOLLY_MODEL` defaults to `base`; unknown values are rejected at import time.
+Each selection has its own app name (`molly-voice-<MOLLY_MODEL>`) and endpoint label (the
+selected model name). Checkpoint paths in `MODELS` refer to files in the shared `molly`
+volume, mounted at `/work`:
+
+| `MOLLY_MODEL` | Weights |
+| --- | --- |
+| `base` | Released PersonaPlex base model; no local checkpoint required |
+| `mimi` | PersonaPlex plus `/work/runs/speaker/adapter.safetensors` |
+| `ecapa` | PersonaPlex plus `/work/runs/ecapa/adapter.safetensors` |
+| `redimnet2` | PersonaPlex plus `/work/runs/redimnet2/adapter.safetensors` |
+| `custom` | Full model at `/work/runs/full/model.safetensors` |
+
+The adapter and custom choices require their trained checkpoints to be present. All choices
+use the configured `VOICE` and `ROLE`; the default role is NVIDIA's assistant-role prompt
+above. Start a new session after changing `ROLE` so the new prompt is prefilled. The current
+voice service uses at most one H100 container per model app, with quantization disabled.
+
+For a persistent deployment, select the model in the same way:
+
+```bash
+MOLLY_MODEL=redimnet2 modal deploy modal_voice.py
+```
+
 `modal_app.py` retains the batch-job app (`molly`), its command runner and optional judge;
 `modal run modal_app.py --cmd "..."` works as before. Both import the image and the same
 `molly` and `molly-hf` volumes from `modal_runtime.py`, which is explicitly included in
-their containers. The recordings volume, `.env` handling and judge settings belong to
+their containers. The TEARS clips volume, `.env` handling and judge settings belong to
 the batch app. GPU and serving limits stay beside each function.
 
 `GET /health` checks that the web app is responding. A browser connects to `/ws/audio` by
@@ -135,9 +162,9 @@ same audio context used by capture. It starts with 160 ms of buffering and sched
 If scheduling a frame would put playback more than one second ahead, the queue skips
 speech that has not started yet and buffers the newest received audio, letting any playing
 frame finish. This can skip words during a network stall, but keeps the conversation running
-with bounded playback delay. Web Audio
-converts the 24 kHz buffer to the output device's rate. Stop cancels all active and future
-sources before closing the context, and old-session audio is ignored. A suspended audio
+with bounded playback delay. Web Audio converts the 24 kHz buffer to the output device's rate.
+Stop cancels all active and future sources before closing the context, and old-session
+audio is ignored. A suspended audio
 context or invalid frame ends the session cleanly so stale audio cannot resume later.
 
 Run the dependency-free JavaScript checks with:
@@ -149,7 +176,9 @@ node --test tests/test_web_*.mjs
 The tests use fake chats, sockets and browser audio devices; they do not download models,
 use a GPU or ask for microphone permission. They cover sample rates and anti-aliasing,
 frame encoding, worklet buffer transfer, late permission results, playback scheduling and
-underruns, queue limits, cleanup and page wiring.
+underruns, recovery from delayed audio bursts, queue limits, cleanup and page wiring.
+Passing these checks does not validate a GPU deployment or a real microphone session;
+check the deployed demo separately in Chrome and Safari with headphones.
 
 ## Speaker-aware fine-tuning
 
