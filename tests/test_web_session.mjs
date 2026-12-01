@@ -241,7 +241,18 @@ test("the page buttons and separate status labels follow the session lifecycle",
   class Element extends EventTarget {
     disabled = false;
     dataset = {};
-    textContent = "";
+    childNodes = [];
+    clientHeight = 110;
+    scrollOffset = 0;
+    get textContent() { return this.childNodes.map((node) => node.textContent).join(""); }
+    set textContent(text) { this.childNodes = text ? [{ textContent: String(text) }] : []; }
+    append(text) { this.childNodes.push({ textContent: String(text) }); }
+    // Synthetic content height lets the page test exercise scrolling without layout.
+    get scrollHeight() { return Math.max(this.clientHeight, this.textContent.length * 10); }
+    get scrollTop() { return this.scrollOffset; }
+    set scrollTop(value) {
+      this.scrollOffset = Math.max(0, Math.min(value, this.scrollHeight - this.clientHeight));
+    }
     value = 0;
     classList = { add() {}, remove() {} };
     click() { if (!this.disabled) this.dispatchEvent(new Event("click")); }
@@ -286,6 +297,20 @@ test("the page buttons and separate status labels follow the session lifecycle",
   assert.equal(elements["microphone-level"].value, 0.6);
   sockets[0].emit("message", { data: JSON.stringify({ type: "text", text: "Hello" }) });
   assert.equal(elements.transcript.textContent, "Hello");
+  const firstTextNode = elements.transcript.childNodes[0];
+  const history = " word".repeat(30);
+  sockets[0].emit("message", { data: JSON.stringify({ type: "text", text: history }) });
+  assert.equal(elements.transcript.textContent, `Hello${history}`);
+  assert.equal(elements.transcript.childNodes[0], firstTextNode, "new text preserves existing text nodes");
+  assert.equal(elements.transcript.scrollTop, elements.transcript.scrollHeight - elements.transcript.clientHeight,
+    "new text follows the bottom as the transcript grows");
+  elements.transcript.scrollTop = 0;
+  sockets[0].emit("message", { data: JSON.stringify({ type: "text", text: " more" }) });
+  assert.equal(elements.transcript.scrollTop, 0, "reading older text is not interrupted");
+  elements.transcript.scrollTop = elements.transcript.scrollHeight - elements.transcript.clientHeight;
+  sockets[0].emit("message", { data: JSON.stringify({ type: "text", text: " latest" }) });
+  assert.equal(elements.transcript.scrollTop, elements.transcript.scrollHeight - elements.transcript.clientHeight,
+    "returning to the bottom resumes following new text");
   sockets[0].emit("message", { data: new ArrayBuffer(FRAME_BYTES) });
   assert.equal(audio.contexts[0].playbackSources.length, 1);
   assert.equal(audio.contexts[0].playbackSources[0].buffer.sampleRate, 24000);
@@ -307,7 +332,7 @@ test("the page buttons and separate status labels follow the session lifecycle",
   audio.nodes[0].frame(new ArrayBuffer(FRAME_BYTES), 0.5);
   assert.equal(sockets[0].sent.length, 2, "microphone frames still reach the server after recovery");
   sockets[0].emit("message", { data: JSON.stringify({ type: "text", text: " again" }) });
-  assert.equal(elements.transcript.textContent, "Hello again");
+  assert.equal(elements.transcript.textContent, `Hello${history} more latest again`);
   elements.stop.click();
   assert.equal(elements.start.disabled, true);
   assert.equal(elements.stop.disabled, true);
@@ -321,6 +346,8 @@ test("the page buttons and separate status labels follow the session lifecycle",
   assert.equal(elements.stop.disabled, true);
   assert.equal(elements["session-status"].textContent, "Disconnected");
   elements.start.click();
+  assert.equal(elements.transcript.textContent, "Waiting for Molly’s words…");
+  assert.equal(elements.transcript.scrollTop, 0, "a new session resets the transcript scroll position");
   sockets[1].open();
   sockets[1].ready();
   await new Promise((resolve) => setImmediate(resolve));

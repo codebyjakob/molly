@@ -65,12 +65,15 @@ function onSessionChange(change) {
 
 function appendText(text) {
   if (!text) return;
+  // Follow new words unless the reader has scrolled back through the transcript.
+  const follow = !hasText || transcript.scrollHeight - transcript.scrollTop - transcript.clientHeight <= 24;
   if (!hasText) {
     transcript.textContent = "";
     transcript.classList.remove("empty");
     hasText = true;
   }
-  transcript.textContent += text;
+  transcript.append(text);
+  if (follow) transcript.scrollTop = transcript.scrollHeight;
 }
 
 const session = new VoiceSession({
@@ -104,6 +107,7 @@ async function startConversation() {
   hasText = false;
   transcript.textContent = "Waiting for Molly’s words…";
   transcript.classList.add("empty");
+  transcript.scrollTop = 0;
   try {
     // Start Web Audio inside the click; microphone permission waits for server ready.
     const prepared = current.prepare();
