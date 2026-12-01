@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="light dark">
+    <title>Molly</title>
+    <link rel="icon" href="data:,">
+    <link rel="stylesheet" href="/static/styles.css">
+    <script type="module" src="/static/app.js"></script>
+  </head>
+  <body>
+    <main>
+      <header>
+        <p class="brand">molly</p>
+        <span id="server-status" class="status" data-state="checking" role="status" aria-live="polite">Checking server…</span>
+      </header>
+
+      <h1>Speak to Molly live.</h1>
+
+      <section class="panel" aria-label="Voice controls">
+        <div class="controls">
+          <button id="start" type="button" disabled aria-describedby="session-status session-detail">Start conversation</button>
+          <button id="stop" type="button" disabled aria-describedby="session-status session-detail">Stop</button>
+        </div>
+        <p id="session-status" class="status session-status" data-state="disconnected" role="status" aria-live="polite">Disconnected</p>
+        <p id="session-detail" class="hint">Start to connect and enable your microphone. Use headphones for a clear conversation.</p>
+        <div class="microphone">
+          <label for="microphone-level">Microphone level</label>
+          <meter id="microphone-level" min="0" max="1" value="0">0</meter>
+          <small id="microphone-status" role="status" aria-live="polite">Microphone off</small>
+        </div>
+      </section>
+
+      <section class="panel" aria-labelledby="conversation-heading">
+        <h2 id="conversation-heading">Conversation</h2>
+        <div id="transcript" class="empty" role="log" aria-live="polite" aria-label="Assistant transcript">
+          <p>No messages yet</p>
+          <p>When you speak, Molly’s words will appear here.</p>
+        </div>
+      </section>
+
+      <footer>
+        <p id="server-detail">Checking the connection to this demo’s server.</p>
+        <button id="check-server" class="check" type="button">Check connection</button>
+      </footer>
+      <noscript><p>Enable JavaScript to check the connection and use this demo.</p></noscript>
+    </main>
+  </body>
+</html>

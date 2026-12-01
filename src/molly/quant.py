@@ -13,7 +13,7 @@ from dataclasses import dataclass
 import torch
 from torch import Tensor, nn
 
-from .kernels import int4_dequantize, int4_matmul
+from .kernels import int4_dequantize, int4_matmul, supported_int4_group
 
 _CLIP_RATIOS = (1.0, 0.95, 0.9, 0.85, 0.8, 0.75)
 
@@ -24,8 +24,16 @@ class QuantConfig:
     clip_search: bool = True  # per group, shrink the range when that lowers the squared error
     skip: tuple[str, ...] = ()  # module names (prefix match) to keep dense
 
+    def __post_init__(self) -> None:
+        _validate_group_size(self.group_size)
+
     def wants(self, name: str, in_features: int) -> bool:
         return in_features % self.group_size == 0 and not any(name == s or name.startswith(s + ".") for s in self.skip)
+
+
+def _validate_group_size(group: int) -> None:
+    if not supported_int4_group(group):
+        raise ValueError(f"int4 group_size must be a power of two of at least 32 (got {group})")
 
 
 def _quantize_rows(w: Tensor, group: int, clip_search: bool) -> tuple[Tensor, Tensor, Tensor]:
@@ -61,8 +69,9 @@ def quantize_int4(w: Tensor, group_size: int = 128, clip_search: bool = True) ->
     w3 = w.reshape(-1, *w.shape[-2:])
     S, N, K = w3.shape
     G = group_size
-    if K % G or G % 2:
-        raise ValueError(f"in_features {K} is not a multiple of the (even) group size {G}")
+    _validate_group_size(G)
+    if K % G:
+        raise ValueError(f"in_features {K} is not a multiple of group size {G}")
     rows = w3.reshape(S * N, K)
     q = torch.empty(S * N, K // G, G // 2, dtype=torch.uint8, device=w.device)
     scales = torch.empty(S * N, K // G, dtype=torch.bfloat16, device=w.device)

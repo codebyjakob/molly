@@ -89,7 +89,7 @@ def duplex_loss(
     per_step = per_step * torch.where(step >= cpspk, weights.user, 1.0)
     valid = out.audio_valid.float()
     aw = valid * per_step
-    audio_target = torch.where(aw > 0, out.audio_target, 0)
+    audio_target = torch.where(out.audio_valid, out.audio_target, 0)
     chunk = max(1, chunk_frames * out.text_target.shape[0])
     audio_ce = chunked_cross_entropy(lm.depth.heads, out.audio_hidden, audio_target, 1, chunk)
     audio_loss = (audio_ce * aw).sum() / aw.sum().clamp(min=1e-6)

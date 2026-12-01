@@ -23,22 +23,11 @@ from torch import Tensor
 from .audio import load_audio
 from .checkpoint import load_voice_embeddings
 from .config import FRAME_SIZE, TEXT_PAD
-from .generate import DuplexGenerator
+from .generate import DuplexGenerator, fit_capacity
 from .lm import DuplexLM
 from .mimi import Mimi
 from .prompts import build_system_prompt, encode_voice, spacer_segment, text_segment, wrap_system_tags
 from .sampling import SamplingConfig
-
-
-def fit_capacity(lm: DuplexLM, batch_size: int = 1, reserve_gb: float = 0.75) -> int:
-    """Longest KV cache (in frames, at most the model context) that fits in free GPU memory."""
-    cfg = lm.cfg.temporal
-    if lm.device.type != "cuda":
-        return cfg.context
-    free, _ = torch.cuda.mem_get_info(lm.device)
-    free += torch.cuda.memory_reserved(lm.device) - torch.cuda.memory_allocated(lm.device)  # cached, unused
-    per_frame = 2 * cfg.num_layers * batch_size * cfg.dim * lm.dtype.itemsize
-    return max(64, min(cfg.context, int((free - reserve_gb * 2**30) // per_frame)))
 
 
 class DuplexChat:
@@ -52,10 +41,13 @@ class DuplexChat:
         capacity: int | None = None,
         cuda_graph: bool | None = None,
     ) -> None:
-        """`capacity`: KV-cache frames (default: as much of the context as fits in GPU memory)."""
+        """`capacity`: upper limit on KV-cache frames (default: as many as fit in GPU memory)."""
         self.lm, self.mimi, self.tokenizer = lm, mimi, tokenizer
         self.batch_size, self.cuda_graph = batch_size, cuda_graph
-        capacity = capacity or fit_capacity(lm, batch_size)
+        fitted = fit_capacity(lm, batch_size)
+        capacity = fitted if capacity is None else min(fitted, capacity)
+        if capacity < 1:
+            raise ValueError("chat capacity must be positive")
         self.generator = DuplexGenerator(lm, batch_size, sampling, capacity, cuda_graph)
         self.device = self.generator.device
 
@@ -88,8 +80,9 @@ class DuplexChat:
     @torch.no_grad()
     def feed(self, pcm: Tensor | np.ndarray) -> tuple[Tensor | None, list[str] | None]:
         """One 80 ms frame of user audio `[B, 1920]` -> (agent audio `[B, 1920]`, text pieces)."""
-        pcm = torch.as_tensor(pcm, dtype=torch.float32).to(self.device, non_blocking=True)
-        out = self.generator.step(self.mimi.encode_frame(pcm.view(self.batch_size, 1, FRAME_SIZE)))
+        pcm = torch.as_tensor(pcm, dtype=torch.float32).reshape(self.batch_size, FRAME_SIZE)
+        frame = pcm[:, None].to(self.device, non_blocking=True)
+        out = self.generator.step(self.mimi.encode_frame(frame), user_pcm=pcm)
         if out is None:
             return None, None
         wav = self.mimi.decode_frame(out.audio)[:, 0]
@@ -109,9 +102,8 @@ class DuplexChat:
             user_wav = load_audio(user_wav)
         n = len(user_wav)
         frames = -(-n // FRAME_SIZE) + self.generator.M  # extra frames flush the acoustic delay
-        padded = torch.zeros(frames, FRAME_SIZE)
+        padded = torch.zeros(frames, FRAME_SIZE)  # (on the host: a speaker embedding may read it there)
         padded.view(-1)[:n] = torch.from_numpy(user_wav)
-        padded = padded.to(self.device)
         audio, text = [], []
         for f in range(frames):
             wav, pieces = self.feed(padded[f : f + 1])

@@ -20,6 +20,7 @@ import json
 import os
 import re
 import tarfile
+import tempfile
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
@@ -34,7 +35,6 @@ from .modules.linear import Linear
 from .quant import Int4Weight, QuantConfig
 
 PERSONAPLEX_REPO = "nvidia/personaplex-7b-v1"
-MOSHIKO_REPO = "kyutai/moshiko-pytorch-bf16"
 LM_FILE = "model.safetensors"
 MIMI_FILE = "tokenizer-e351c8d8-checkpoint125.safetensors"
 TEXT_TOKENIZER_FILE = "tokenizer_spm_32k_3.model"
@@ -287,6 +287,17 @@ def load_lm(
         return _materialize(cfg, tensors, device, dtype, quant)
 
 
+def cache_file(source: Path, name: str, *settings) -> Path:
+    """Where `$MOLLY_CACHE` (default `~/.cache/molly`) keeps what was derived from the file
+    `source` with `settings`; `name` is a pattern for the file name, e.g. `"lm-int4-{}.safetensors"`.
+    The name changes whenever the source file or the settings do."""
+    source = source.resolve()
+    stat = source.stat()
+    key = "|".join(map(str, (source, stat.st_size, stat.st_mtime_ns, *settings)))
+    root = Path(os.environ.get("MOLLY_CACHE", "~/.cache/molly")).expanduser()
+    return root / name.format(hashlib.sha1(key.encode()).hexdigest()[:16])
+
+
 def load_lm_int4_cached(
     path_or_repo: str | Path = PERSONAPLEX_REPO,
     device: str | torch.device = "cuda",
@@ -294,25 +305,57 @@ def load_lm_int4_cached(
     quant: QuantConfig = QuantConfig(),
     filename: str = LM_FILE,
 ) -> DuplexLM:
-    """`load_lm(..., quant=quant)` through an on-disk int4 copy in `$MOLLY_CACHE` (default
-    `~/.cache/molly`): the first call quantizes and saves it (~4.5 GB for the 7B LM), later calls
-    load in a couple of seconds instead of re-reading and re-quantizing 16.7 GB."""
+    """`load_lm(..., quant=quant)` through an int4 copy in `$MOLLY_CACHE`: the first call
+    quantizes and saves it (~4.5 GB for the 7B LM), later calls load in a couple of seconds
+    instead of re-reading and re-quantizing 16.7 GB."""
     from safetensors import safe_open
 
-    src = resolve_file(path_or_repo, filename).resolve()
+    src = resolve_file(path_or_repo, filename)
     with safe_open(str(src), framework="pt") as f:
         if any(k.endswith(".weight.qweight") for k in f.keys()):  # noqa: SIM118 - already int4
             return load_lm(src, device=device, dep_q=dep_q)
-    stat = src.stat()
-    key = hashlib.sha1(f"{src}|{stat.st_size}|{stat.st_mtime_ns}|{quant}|{dep_q}".encode()).hexdigest()[:16]
-    cache = Path(os.environ.get("MOLLY_CACHE", "~/.cache/molly")).expanduser() / f"lm-int4-{key}.safetensors"
+    cache = cache_file(src, "lm-int4-{}.safetensors", quant, dep_q)
     if cache.exists():
         return load_lm(cache, device=device)
     lm = load_lm(src, device=device, quant=quant, dep_q=dep_q)
     cache.parent.mkdir(parents=True, exist_ok=True)
-    tmp = cache.with_suffix(".tmp")
-    save_lm(lm, tmp)
-    tmp.rename(cache)
+    with tempfile.NamedTemporaryFile(dir=cache.parent, prefix=cache.stem + ".", suffix=".tmp", delete=False) as f:
+        tmp = Path(f.name)
+    try:
+        save_lm(lm, tmp)
+        # The temporary file and safetensors' own writes are private (0600): open the cache up as
+        # any new file, so a `$MOLLY_CACHE` shared by several users serves all of them.
+        umask = os.umask(0)
+        os.umask(umask)
+        tmp.chmod(0o666 & ~umask)
+        tmp.replace(cache)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return lm
+
+
+def load_inference_lm(
+    path_or_repo: str | Path = PERSONAPLEX_REPO,
+    device: str | torch.device = "cuda",
+    quant: bool | None = None,
+    adapter: str | Path | None = None,
+    cache: bool = True,
+) -> DuplexLM:
+    """The LM as inference runs it: the 8 agent depth steps only, int4 weights (cached on disk)
+    when `quant` or, by default, when the GPU has less than 24 GB, plus an optional LoRA adapter."""
+    device = torch.device(device)
+    if quant is None:
+        quant = device.type == "cuda" and torch.cuda.get_device_properties(device).total_memory < 24 * 2**30
+    if quant and cache:
+        lm = load_lm_int4_cached(path_or_repo, device, dep_q=8)
+    else:
+        lm = load_lm(path_or_repo, device=device, quant=QuantConfig() if quant else None, dep_q=8)
+    if adapter:
+        from .lora import load_lora
+
+        load_lora(lm, adapter)
+        if lm.speaker is not None:  # (its streaming weights, before anything fits itself to free memory)
+            lm.speaker.encoder.prepare(lm.device)
     return lm
 
 
@@ -418,3 +461,64 @@ def load_voice_embeddings(path: str | Path, cfg: LMConfig | None = None) -> tupl
     # slot (n + 1) % r as target, where only the delayed streams were already written.
     forced = torch.tensor(cfg.delays) > 0
     return emb, ring[:, n % r].clone(), ring[:, (n + 1) % r].clone(), forced
+
+
+@torch.no_grad()
+def preset_voice_codes(
+    lm: DuplexLM, path: str | Path, max_restarts: int = 500, seed: int = 0, cache: bool = True
+) -> Tensor:
+    """Aligned agent Mimi codes `[8, V]` of a PersonaPlex `voices/*.pt` preset, recovered from its
+    embeddings, so the preset can prefix training data (`build_system_prompt` takes codes).
+
+    Each step's embedding is a sum of one row per embedding table: coordinate ascent over the
+    tables finds the tokens, and frames stuck in a local optimum restart from a random point
+    until every residual is at bf16 rounding level. The last frames come from the token ring.
+    The codes are kept in `$MOLLY_CACHE` (`cache`): recovering them takes a float32 copy of the
+    embedding tables, 1 GB that a small GPU may not have to spare next to the model.
+    """
+    kept = cache_file(Path(path), "voices/{}.pt", seed)
+    if cache and kept.exists():
+        return torch.load(kept, weights_only=True)
+    codes = _invert_voice(lm, path, max_restarts, seed)
+    if cache:
+        kept.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(codes, kept)
+    return codes
+
+
+def _invert_voice(lm: DuplexLM, path: str | Path, max_restarts: int, seed: int) -> Tensor:
+    emb, input_row, target_row, _ = load_voice_embeddings(path, lm.cfg)
+    tables = lm.embed.weight.float().split(list(lm.embed.cards))
+    norms = [(t * t).sum(-1) for t in tables]
+    x = emb.to(lm.device).float()
+    N, K = x.shape[0], len(tables)
+    gen = torch.Generator(lm.device).manual_seed(seed)
+
+    def ascend(tok: Tensor) -> tuple[Tensor, Tensor]:
+        res = x - sum(t[tok[:, s]] for s, t in enumerate(tables))
+        for _ in range(4):
+            for s, t in enumerate(tables):
+                res += t[tok[:, s]]
+                tok[:, s] = (2 * res @ t.T - norms[s]).argmax(-1)
+                res -= t[tok[:, s]]
+        return tok, res.norm(dim=-1) / x.norm(dim=-1)
+
+    best, err = ascend(torch.zeros(N, K, dtype=torch.long, device=lm.device))
+    for _ in range(max_restarts):
+        stuck = err > 0.02
+        if not stuck.any():
+            break
+        tok = best.clone()
+        kick = stuck[:, None] & (torch.rand(N, K, device=lm.device, generator=gen) < 0.3)
+        tok[kick] = torch.randint(0, lm.cfg.card, (int(kick.sum()),), device=lm.device, generator=gen)
+        tok, e = ascend(tok)
+        better = e < err
+        best[better], err[better] = tok[better], e[better]
+    if (err > 0.02).any():
+        raise RuntimeError(f"{path}: could not invert {int((err > 0.02).sum())} of {N} prompt steps")
+    # Step t reads stream s of frame t - 1 - d_s; the ring holds the input and target rows of step N.
+    rows = torch.cat((best.cpu(), input_row[None], target_row[None]))  # steps 0 .. N + 1
+    delays = torch.tensor(lm.cfg.delays)
+    agent = list(lm.cfg.agent_streams)
+    frames = torch.arange(N)[:, None] + 1 + delays[agent][None, :]  # [V = N, 8]
+    return rows[frames, torch.tensor(agent)[None, :]].T.contiguous()

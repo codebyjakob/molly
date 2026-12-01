@@ -1,7 +1,7 @@
 """Streaming full-duplex decoding.
 
 Every 80 ms the generator receives one frame of user Mimi codes and emits one frame of agent
-text + agent Mimi codes. Improvements over the reference `LMGen`:
+text + agent Mimi codes. Compared with the reference `LMGen`:
 
 * the system prompt (voice + text) is prefilled with ONE batched temporal-transformer pass
   instead of one full step (temporal + 16 depth steps) per prompt frame;
@@ -12,18 +12,32 @@ text + agent Mimi codes. Improvements over the reference `LMGen`:
 
 Delay bookkeeping uses a small sliding window of token rows in the *step* domain: row `n` holds
 what step `n` consumes as target, i.e. stream `s` of aligned frame `n - d_s`.
+
+The text stream of each batch row can be steered per step (`text_mode`): sampled (`TEXT_FREE`),
+forced (`TEXT_FORCE`), or `TEXT_SPEAK`: the model decides *when* to speak (it samples PAD, EPAD
+or a word token as usual) and the caller decides *what*: a sampled word token is replaced by the
+given one. That lets the model narrate a script at its own pace (`molly.simulate`).
+
+A model with a speaker embedding (`molly.speaker_embedding`) streams it eagerly, before each graph
+replay: every step gives it the user's frame (codes, and the PCM for an encoder that reads audio),
+and the graph reads the embedding it returns from a static buffer.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 
+import numpy as np
 import torch
 from torch import Tensor
 
+from .config import TEXT_EPAD, TEXT_PAD
+from .cuda_graph import capture
 from .lm import DuplexLM
 from .prompts import SILENCE_TOKENS
 from .sampling import SamplingConfig, sample
+
+TEXT_FREE, TEXT_FORCE, TEXT_SPEAK = 0, 1, 2
 
 
 @dataclass
@@ -33,6 +47,34 @@ class StepOutput:
     frame: int  # aligned frame index (counted from the start, prompt included)
 
 
+# ---------------------------------------------------------------------------- KV-cache sizing
+def _free_gpu_bytes(lm: DuplexLM, reserve_gb: float) -> float:
+    free, _ = torch.cuda.mem_get_info(lm.device)
+    free += torch.cuda.memory_reserved(lm.device) - torch.cuda.memory_allocated(lm.device)  # cached, unused
+    return free - reserve_gb * 2**30
+
+
+def _kv_bytes_per_frame(lm: DuplexLM) -> int:
+    cfg = lm.cfg.temporal
+    return 2 * cfg.num_layers * cfg.dim * lm.dtype.itemsize  # keys and values of every layer
+
+
+def fit_capacity(lm: DuplexLM, batch_size: int = 1, reserve_gb: float = 0.75) -> int:
+    """Longest KV cache (in frames, at most the model context) that fits in free GPU memory."""
+    context = lm.cfg.temporal.context
+    if lm.device.type != "cuda":
+        return context
+    return max(64, min(context, int(_free_gpu_bytes(lm, reserve_gb) // (batch_size * _kv_bytes_per_frame(lm)))))
+
+
+def fit_batch(lm: DuplexLM, capacity: int, reserve_gb: float = 1.25, limit: int = 32) -> int:
+    """Largest batch (at most `limit`) whose KV caches of `capacity` frames fit in free GPU memory."""
+    if lm.device.type != "cuda":
+        return limit
+    return max(1, min(limit, int(_free_gpu_bytes(lm, reserve_gb) // (capacity * _kv_bytes_per_frame(lm)))))
+
+
+# ---------------------------------------------------------------------------------- generator
 class DuplexGenerator:
     """Stateful streaming decoder for a `DuplexLM` (all batch rows advance in lockstep).
 
@@ -56,14 +98,15 @@ class DuplexGenerator:
         cfg = lm.cfg
         self.cfg, self.batch_size, self.sampling = cfg, batch_size, sampling
         self.device = dev = lm.device
+        self.capacity = capacity or cfg.temporal.context  # frames of prompt + conversation
         self.M = M = cfg.max_delay
         self.W = 2 * M + 2
         self.G = G = 1 + cfg.codebooks_per_speaker  # generated streams: text + agent audio
-        K = cfg.num_streams
-        delays = lm.delays
+        K, delays = cfg.num_streams, lm.delays
         with torch.no_grad():
-            self.cache = lm.init_cache(batch_size, capacity)
+            self.cache = lm.init_cache(batch_size, self.capacity)
             self.depth_cache = lm.depth.init_cache(batch_size, G - 1)
+        self.speaker_state = None  # (`reset`)
         long = {"dtype": torch.long, "device": dev}
         self.window = torch.zeros(batch_size, K, self.W, **long)
         self.forced = torch.zeros(batch_size, K, self.W, dtype=torch.bool, device=dev)
@@ -83,22 +126,28 @@ class DuplexGenerator:
         self._user = self._silence.clone()
         self._text = torch.zeros(batch_size, 1, **long)
         self._agent = torch.zeros(batch_size, G - 1, **long)
-        self._force_text = torch.zeros(batch_size, 1, dtype=torch.bool, device=dev)
+        self._text_mode = torch.zeros(batch_size, 1, **long)
         self._force_agent = torch.zeros(batch_size, 1, dtype=torch.bool, device=dev)
         self._out = torch.zeros(batch_size, G, **long)
+        self._speaker = None if lm.speaker is None else torch.zeros(batch_size, 1, lm.speaker.encoder.dim, device=dev)
 
         self.step_idx = 0
         self.prompt_frames = 0
         self._graph: torch.cuda.CUDAGraph | None = None
         self.reset()
         if (dev.type == "cuda") if cuda_graph is None else cuda_graph:
-            self._capture()
+            self._user.copy_(lm.initial[cfg.user_streams.start :])  # valid tokens for the warm-up runs
+            state = [self.window, self.forced, self.cache.pos, self.cache.offset]
+            # (the KV slots written while capturing are invisible once the positions are restored)
+            self._graph, _ = capture(self._step, state)
 
     # ------------------------------------------------------------------------------ lifecycle
     @torch.no_grad()
     def reset(self) -> None:
-        """Start a new conversation (keeps allocations, so a captured graph stays valid)."""
+        """Start a new conversation (keeps the graph's allocations, so a captured graph stays valid)."""
         self.cache.reset()
+        if self.lm.speaker is not None:
+            self.speaker_state = self.lm.speaker.init_state(self.batch_size, self.capacity)
         K, M = self.cfg.num_streams, self.M
         self.window.copy_(self.lm.initial.view(1, K, 1).expand_as(self.window))
         self.forced.zero_()
@@ -160,14 +209,26 @@ class DuplexGenerator:
         user_codes: Tensor | None,
         text: Tensor | None = None,
         agent_codes: Tensor | None = None,
+        text_mode: Tensor | None = None,
+        user_pcm: np.ndarray | Tensor | None = None,
     ) -> StepOutput | None:
         """Consume user frame `n` (`[B, 8]`, None = silence) and return agent frame `n - max_delay`
         (None while that frame is still part of the prompt). `text` / `agent_codes` optionally
-        force the agent side of frame `n` (teacher forcing, scripted text)."""
+        force the agent side of frame `n` (teacher forcing, scripted text); `text_mode[B]`
+        (`TEXT_FREE` / `TEXT_FORCE` / `TEXT_SPEAK`, default: force every row) applies `text` per row.
+        `user_pcm[B, 1920]`, the 24 kHz audio of the user frame, feeds a speaker embedding that
+        reads audio (it needs it whenever `user_codes` is given)."""
         self._user.copy_(self._silence if user_codes is None else user_codes)
-        self._force_text.fill_(text is not None)
+        if self.speaker_state is not None:
+            if user_pcm is None and user_codes is not None and self.lm.speaker.encoder.reads == "audio":
+                raise ValueError("this model's speaker embedding reads audio: pass the user's PCM")
+            self._speaker.copy_(self.lm.speaker.step(self._user, user_pcm, self.speaker_state))
         if text is not None:
             self._text.copy_(text.view(-1, 1))
+        if text_mode is None:
+            self._text_mode.fill_(TEXT_FREE if text is None else TEXT_FORCE)
+        else:
+            self._text_mode.copy_(text_mode.view(-1, 1))
         self._force_agent.fill_(agent_codes is not None)
         if agent_codes is not None:
             self._agent.copy_(agent_codes)
@@ -182,6 +243,12 @@ class DuplexGenerator:
         out = self._out.clone()
         return StepOutput(text=out[:, 0], audio=out[:, 1:], frame=frame)
 
+    @property
+    def last_text(self) -> Tensor:
+        """`[B]` text token of the frame the last `step` generated (`StepOutput` emits it together
+        with its audio one step later; read this to react to the text without that delay)."""
+        return self.window[:, 0, self.M]
+
     def _step(self) -> None:
         """One frame, entirely on device with static shapes (this is what the graph captures)."""
         M, G = self.M, self.G
@@ -189,12 +256,12 @@ class DuplexGenerator:
         window[:, self._user_idx] = self._user
         forced.index_fill_(1, self._user_idx, True)
         for idx, value, on in (
-            (self._text_idx, self._text, self._force_text),
+            (self._text_idx, self._text, self._text_mode == TEXT_FORCE),
             (self._agent_idx, self._agent, self._force_agent),
         ):
             window[:, idx] = torch.where(on, value, window[:, idx])
             forced[:, idx] |= on
-        tokens = self._core(self.window[:, :, M], self.window[:, :G, M + 1], self.forced[:, :G, M + 1])
+        tokens = self._generate(self.window[:, :, M], self.window[:, :G, M + 1], self.forced[:, :G, M + 1])
         self.window[:, :G, M + 1] = tokens
         self.forced[:, :G, M + 1] = True
         self._out.copy_(window[:, self._emit_idx])
@@ -203,10 +270,14 @@ class DuplexGenerator:
         self.forced[:, :, :-1] = self.forced[:, :, 1:].clone()
         self.forced[:, :, -1] = False
 
-    def _core(self, in_row: Tensor, target: Tensor, target_forced: Tensor) -> Tensor:
+    def _generate(self, in_row: Tensor, target: Tensor, target_forced: Tensor) -> Tensor:
+        """The generated streams `[B, G]` of the next row from the row before it, `in_row[B, K]`:
+        sampled, except where `target_forced[B, G]` keeps the given `target`."""
         lm, s, G = self.lm, self.sampling, self.G
-        h = lm.temporal_step(in_row[:, None], self.cache)[:, 0]
+        h = lm.temporal_step(in_row[:, None], self.cache, speaker=self._speaker)[:, 0]
         tok = sample(lm.text_head(h), s.text_temperature, s.text_top_k)
+        speak = (self._text_mode[:, 0] == TEXT_SPEAK) & (tok != TEXT_PAD) & (tok != TEXT_EPAD)
+        tok = torch.where(speak, self._text[:, 0], tok)
         tok = torch.where(target_forced[:, 0], target[:, 0], tok)
         out = [tok]
         proj = lm.depth.project(h, G - 1)  # all agent steps' input projections in one GEMM
@@ -215,20 +286,3 @@ class DuplexGenerator:
             tok = torch.where(target_forced[:, k + 1], target[:, k + 1], sample(logits, s.temperature, s.top_k))
             out.append(tok)
         return torch.stack(out, dim=1)
-
-    @torch.no_grad()
-    def _capture(self) -> None:
-        state = (self.window.clone(), self.forced.clone(), self.cache.pos.clone(), self.cache.offset.clone())
-        self._user.copy_(self.lm.initial[self.cfg.user_streams.start :])  # valid for any vocabulary
-        side = torch.cuda.Stream()
-        side.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(side):  # warm up kernels, autotuning and the allocator
-            for _ in range(2):
-                self._step()
-        torch.cuda.current_stream().wait_stream(side)
-        self._graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(self._graph):
-            self._step()
-        # Warm-up and capture advanced the state: restore it (the KV slots they wrote are masked).
-        for dst, src in zip((self.window, self.forced, self.cache.pos, self.cache.offset), state, strict=True):
-            dst.copy_(src)

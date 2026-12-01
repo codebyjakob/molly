@@ -47,16 +47,18 @@ def run_live(
     import soundfile
 
     mic: queue.Queue[np.ndarray] = queue.Queue()
-    speaker: deque[np.ndarray] = deque()
+    speaker: deque[np.ndarray] = deque(maxlen=max_lag_frames)
     stats = {"underruns": 0, "dropped": 0, "playing": False}
 
     def callback(indata, outdata, frames, _time, status) -> None:
         mic.put(indata[:, 0].copy())
-        if speaker:
-            outdata[:, 0] = speaker.popleft()
-        else:
+        try:
+            agent = speaker.popleft()
+        except IndexError:
             outdata.fill(0)
             stats["underruns"] += stats["playing"]
+        else:
+            outdata[:, 0] = agent
 
     recorder = soundfile.SoundFile(str(record), "w", SAMPLE_RATE, 2) if record else None
     pending_user: deque[np.ndarray] = deque()  # the agent answers frame n one step later
@@ -86,8 +88,6 @@ def run_live(
                 agent = pcm[0].cpu().numpy()
                 speaker.append(agent)
                 stats["playing"] = True
-                while len(speaker) > max_lag_frames:
-                    speaker.popleft()
                 if recorder is not None:
                     recorder.write(np.stack((agent, pending_user.popleft()), axis=1))
                 text = pieces[0]

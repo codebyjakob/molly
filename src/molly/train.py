@@ -1,15 +1,21 @@
 """Training: full fine-tuning, LoRA, QLoRA (int4 base + LoRA) or from scratch, on one GPU.
 
 PersonaPlex recipe (full fine-tuning): AdamW, cosine decay, temporal lr 2e-6, depth lr 4e-6,
-batch 32 x 2048 frames = 163.84 s, loss masked on the system prompt. That needs datacenter GPUs
-(see `apply_fsdp` for multi-GPU loops); QLoRA trains the 7B model on an 8 GB consumer GPU:
+batch 32 x 2048 frames = 163.84 s, loss masked on the system prompt. That needs datacenter GPUs;
+QLoRA trains the 7B model on an 8 GB consumer GPU:
 
     molly prepare --manifest dialogues.jsonl --out data/
     molly train --data data/ --out runs/qlora --quant --lora-rank 16 --seq-len 1024
 
 Every `TrainConfig` field is a `molly train` flag. A run directory holds `config.json`, the
 weights (`adapter.safetensors` for LoRA runs, `model.safetensors` otherwise) and `state.pt`
-(optimizer, schedule, RNG), so re-running the same command resumes.
+(optimizer, schedule, RNG), so re-running the same command resumes. LoRA runs also keep every
+checkpoint's adapter (`adapter_000250.safetensors`, ...), to pick the step by validation loss.
+
+`--speaker <spec>` adds a speaker embedding (`molly.speaker_embedding`) trained with the adapters,
+e.g. `--speaker mimi:dim=256` (a trainable encoder) or `--speaker wavlm` (a frozen one, read from its
+`molly speaker embed` cache). With speaker targets in the data (`molly speaker targets`) its proxy
+losses add to the LM loss.
 """
 
 from __future__ import annotations
@@ -17,6 +23,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import math
+import shutil
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -26,16 +33,17 @@ import torch
 
 from .checkpoint import PERSONAPLEX_REPO, load_lm, save_lm
 from .config import PRESETS, personaplex_7b
-from .data import TokenDataset
+from .data import TokenDataset, TokenMixture, frame_stats, open_tokens
 from .lm import DuplexLM
 from .lora import LoRAConfig, add_lora_, load_lora, save_lora
 from .loss import LossWeights, duplex_loss
 from .quant import QuantConfig
+from .speaker_embedding import SpeakerConfig, attach_speaker_, scored_steps
 
 
 @dataclass
 class TrainConfig:
-    data: str  # directory written by `molly prepare`
+    data: str  # directory written by `molly prepare`, or a mixture `dir:weight,dir:weight,...`
     out: str  # run directory (resumes if it already holds a run)
     init: str | None = PERSONAPLEX_REPO  # checkpoint (HF repo, file or dir); None = random init
     model: str | None = None  # config preset; default: the checkpoint's own (PersonaPlex-7B)
@@ -44,7 +52,7 @@ class TrainConfig:
     lora_rank: int = 0  # 0 = train all weights
     lora_alpha: float = 32.0
     lora_dropout: float = 0.0
-    seq_len: int = 2048  # frames per example (12.5 per second)
+    seq_len: int = 2048  # longest example in frames (12.5 per second); batches pad to their longest
     batch_size: int = 1
     grad_accum: int = 32
     steps: int = 1000
@@ -58,11 +66,14 @@ class TrainConfig:
     semantic_weight: float = 1.0
     acoustic_weight: float = 0.02
     user_weight: float = 1.0  # 0 skips the user-stream depth steps entirely
+    speaker: str | None = None  # a speaker embedding, e.g. "mimi:dim=256" (LoRA runs; `molly.speaker_embedding`)
+    speaker_lr: float = 1e-3
+    speaker_weight: float = 1.0  # its proxy losses (attributes + identity) relative to the LM loss
     grad_checkpointing: bool = True
     offload_optimizer: bool | None = None  # AdamW state in CPU memory; None = on for QLoRA
     compile: bool = True  # regional torch.compile of the transformer layers
     log_every: int = 10
-    save_every: int = 250
+    save_every: int = 250  # LoRA runs keep each checkpoint's adapter as well
     seed: int = 0
     device: str = "cuda"
 
@@ -94,12 +105,13 @@ class OffloadedAdamW(torch.optim.AdamW):
         for group in groups:
             masters = []
             for p in group["params"]:
-                master = torch.empty(p.shape, dtype=torch.float32, pin_memory=True).copy_(p.detach())
-                master.grad = torch.zeros_like(master).pin_memory()
+                master = torch.empty(p.shape, dtype=torch.float32, device="cpu", pin_memory=p.is_cuda).copy_(p.detach())
+                master.grad = torch.zeros(p.shape, dtype=torch.float32, device="cpu", pin_memory=p.is_cuda)
                 self._pairs.append((p, master))
                 masters.append(master)
             cpu_groups.append({**group, "params": masters})
         super().__init__(cpu_groups, foreach=True, **kwargs)
+        self._cuda_devices = {p.device for p, _ in self._pairs if p.is_cuda}
 
     @torch.no_grad()
     def step(self, closure=None):
@@ -108,7 +120,8 @@ class OffloadedAdamW(torch.optim.AdamW):
                 master.grad.copy_(p.grad, non_blocking=True)
             else:
                 master.grad.zero_()
-        torch.cuda.current_stream().synchronize()
+        for device in self._cuda_devices:
+            torch.cuda.current_stream(device).synchronize()
         super().step()
         for p, master in self._pairs:
             p.copy_(master, non_blocking=True)
@@ -119,9 +132,14 @@ class OffloadedAdamW(torch.optim.AdamW):
 
 
 def build_optimizer(
-    model: DuplexLM, lr: float, depth_lr: float, weight_decay: float = 0.0, offload: bool = False
+    model: DuplexLM,
+    lr: float,
+    depth_lr: float,
+    weight_decay: float = 0.0,
+    offload: bool = False,
+    module_lr: dict[str, float] | None = None,
 ) -> torch.optim.Optimizer:
-    groups = model.param_groups(lr, weight_decay, depth=depth_lr)
+    groups = model.param_groups(lr, weight_decay, depth=depth_lr, **(module_lr or {}))
     kwargs = {"betas": (0.9, 0.95), "eps": 1e-8}
     if offload:
         return OffloadedAdamW(groups, **kwargs)
@@ -129,25 +147,13 @@ def build_optimizer(
     return torch.optim.AdamW(groups, fused=fused or None, **kwargs)
 
 
-def apply_fsdp(model: DuplexLM, mesh=None, param_dtype=torch.bfloat16, reduce_dtype=torch.float32) -> DuplexLM:
-    """FSDP2 (`fully_shard`) with one unit per transformer layer and per output head (the loss
-    calls the heads outside `forward`); keeps fp32 master weights when the model was loaded in
-    fp32 and computes in `param_dtype`. Call after `enable_gradient_checkpointing`, under
-    torchrun with one process per GPU."""
-    from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
-
-    kw = {"mesh": mesh, "mp_policy": MixedPrecisionPolicy(param_dtype=param_dtype, reduce_dtype=reduce_dtype)}
-    for module in (*model.transformer.layers, *model.depth.transformer.layers, model.text_head, model.depth.heads):
-        fully_shard(module, **kw)
-    fully_shard(model.depth, **kw)
-    fully_shard(model, **kw)
-    return model
-
-
-def build_model(cfg: TrainConfig, resume: Path | None = None) -> DuplexLM:
+def build_model(cfg: TrainConfig, data: TokenDataset | TokenMixture, resume: Path | None = None) -> DuplexLM:
+    """`data`: what a new speaker embedding takes its proxy heads and standardization from."""
     device, dtype = torch.device(cfg.device), getattr(torch, cfg.dtype)
     if cfg.quant and not cfg.lora_rank:
         raise ValueError("quantized weights are frozen: QLoRA needs --lora-rank > 0")
+    if cfg.speaker and not cfg.lora_rank:
+        raise ValueError("the speaker embedding trains with adapters: it needs --lora-rank > 0")
     preset = PRESETS[cfg.model]() if cfg.model else None
     # Without a user-stream loss only the agent depth steps are built (less memory and compute).
     dep_q = (preset or personaplex_7b()).codebooks_per_speaker if cfg.user_weight == 0 else None
@@ -166,6 +172,13 @@ def build_model(cfg: TrainConfig, resume: Path | None = None) -> DuplexLM:
             load_lora(model, adapter)
         else:
             add_lora_(model, LoRAConfig(cfg.lora_rank, cfg.lora_alpha, cfg.lora_dropout))
+    if cfg.speaker and model.speaker is None:
+        targets = {"attributes": data.speaker_attributes or {}, "xvector_dim": data.xvector_dim}
+        speaker = attach_speaker_(model, SpeakerConfig.parse(cfg.speaker, **targets))
+        if not speaker.encoder.trainable:
+            speaker.standardize_(*frame_stats(data, speaker.source, speaker.encoder.warmup))
+    elif cfg.speaker and SpeakerConfig.parse(cfg.speaker).spec != model.speaker.cfg.spec:
+        raise ValueError(f"the run's adapter has the speaker embedding {model.speaker.cfg.spec}, not {cfg.speaker}")
     model.enable_gradient_checkpointing(cfg.grad_checkpointing)
     if cfg.compile:
         model.compile_layers()
@@ -174,7 +187,9 @@ def build_model(cfg: TrainConfig, resume: Path | None = None) -> DuplexLM:
 
 def _save(model: DuplexLM, opt, sched, step: int, rng: np.random.Generator, cfg: TrainConfig, out: Path) -> None:
     if cfg.lora_rank:
-        save_lora(model, out / "adapter.safetensors")
+        adapter = out / f"adapter_{step:06d}.safetensors"
+        save_lora(model, adapter)
+        shutil.copyfile(adapter, out / "adapter.safetensors")
     else:
         save_lm(model, out / "model.safetensors")
     state = {
@@ -193,10 +208,17 @@ def train(cfg: TrainConfig) -> DuplexLM:
     (out / "config.json").write_text(json.dumps(asdict(cfg), indent=2))
     torch.backends.cuda.matmul.allow_tf32 = True
 
-    model = build_model(cfg, resume)
+    data = open_tokens(cfg.data)
+    model = build_model(cfg, data, resume)
+    speaker = model.speaker is not None
+    source = model.speaker.source if speaker else None
+    proxy = speaker and model.speaker.has_proxy
+    if proxy and data.speaker_attributes is None:
+        raise ValueError("the speaker embedding has proxy heads but the data no targets (`molly speaker targets`)")
     lr = cfg.lr or (1e-4 if cfg.lora_rank else 2e-6)
     offload = cfg.quant if cfg.offload_optimizer is None else cfg.offload_optimizer
-    opt = build_optimizer(model, lr, cfg.depth_lr_scale * lr, cfg.weight_decay, offload)
+    module_lr = {"speaker": cfg.speaker_lr} if speaker else None
+    opt = build_optimizer(model, lr, cfg.depth_lr_scale * lr, cfg.weight_decay, offload, module_lr)
     sched = cosine_schedule(opt, cfg.steps, cfg.warmup, cfg.min_lr_ratio)
     rng = np.random.default_rng(cfg.seed)
     start = 0
@@ -208,11 +230,12 @@ def train(cfg: TrainConfig) -> DuplexLM:
         start = state["step"]
         print(f"resuming from step {start}")
 
-    data = TokenDataset(cfg.data)
     weights = cfg.loss_weights()
     depth_steps = model.cfg.codebooks_per_speaker if weights.user == 0 else None
-    trainable = [p for p in model.parameters() if p.requires_grad]
-    n_train = sum(p.numel() for p in trainable)
+    # The speaker embedding's gradients are clipped on their own: the adapters' updates stay as without it.
+    trainable = [p for n, p in model.named_parameters() if p.requires_grad and not n.startswith("speaker.")]
+    speaker_params = [p for p in model.speaker.parameters() if p.requires_grad] if speaker else []
+    n_train = sum(p.numel() for p in trainable + speaker_params)
     print(f"{len(data)} examples ({data.num_frames / 12.5 / 3600:.1f} h), {n_train / 1e6:.1f}M trainable parameters")
     device = torch.device(cfg.device)
     autocast = torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda")
@@ -221,18 +244,27 @@ def train(cfg: TrainConfig) -> DuplexLM:
 
     tic, frames = time.perf_counter(), 0
     for step in range(start, cfg.steps):
-        metrics = torch.zeros(6, device=device)
+        metrics = torch.zeros(9 if proxy else 6, device=device)
         for _ in range(cfg.grad_accum):
-            codes, mask = data.sample(cfg.batch_size, cfg.seq_len, rng)
-            codes = codes.pin_memory().to(device, non_blocking=True) if device.type == "cuda" else codes
-            mask = mask.to(device, non_blocking=True)
+            batch = data.sample(cfg.batch_size, cfg.seq_len, rng, source).to(device)
             with autocast:
-                loss = duplex_loss(model, model(codes, mask, depth_steps), weights)
-            (loss.loss / cfg.grad_accum).backward()
-            parts = (loss.loss.detach(), loss.text, loss.audio, loss.agent_semantic, loss.agent_acoustic, loss.user)
+                pred = model(batch.codes, batch.loss_mask, depth_steps, batch.prompt, batch.speaker)
+                loss = duplex_loss(model, pred, weights)
+                total = loss.loss
+                if proxy:
+                    t = batch.targets
+                    steps = scored_steps(batch.codes[:, 0] >= 0, t["start"])  # (every real frame)
+                    proxies = model.speaker.proxy_loss(pred.speaker, steps, t["labels"], t["xvector"])
+                    total = total + cfg.speaker_weight * proxies.loss
+            (total / cfg.grad_accum).backward()
+            parts = [loss.loss.detach(), loss.text, loss.audio, loss.agent_semantic, loss.agent_acoustic, loss.user]
+            if proxy:
+                parts += [proxies.attributes, proxies.accuracy, proxies.identity]
             metrics += torch.stack(parts) / cfg.grad_accum
-            frames += codes.numel() // codes.shape[1]
+            frames += batch.loss_mask.numel()
         grad_norm = torch.nn.utils.clip_grad_norm_(trainable, cfg.max_grad_norm)
+        if speaker:
+            speaker_norm = torch.nn.utils.clip_grad_norm_(speaker_params, cfg.max_grad_norm)
         opt.step()
         sched.step()
         opt.zero_grad(set_to_none=True)
@@ -241,10 +273,13 @@ def train(cfg: TrainConfig) -> DuplexLM:
             m = metrics.tolist()  # the only host sync of the step
             dt, tic = time.perf_counter() - tic, time.perf_counter()
             mem = torch.cuda.max_memory_allocated(device) / 2**30 if device.type == "cuda" else 0.0
+            extra = f" | speaker gnorm {speaker_norm.item():.2f}" if speaker else ""
+            if proxy:
+                extra += f" ce {m[6]:.3f} acc {m[7]:.3f} cos {m[8]:.3f}"
             print(
                 f"step {step + 1:6d} | loss {m[0]:.4f} text {m[1]:.3f} audio {m[2]:.3f} "
                 f"(sem {m[3]:.3f} ac {m[4]:.3f} user {m[5]:.3f}) | gnorm {grad_norm.item():.2f} "
-                f"lr {sched.get_last_lr()[0]:.2e} | {frames / dt:.0f} frames/s | {mem:.2f} GiB",
+                f"lr {sched.get_last_lr()[0]:.2e} | {frames / dt:.0f} frames/s | {mem:.2f} GiB{extra}",
                 flush=True,
             )
             frames = 0

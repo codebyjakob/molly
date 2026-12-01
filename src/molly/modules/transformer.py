@@ -30,19 +30,16 @@ Rope = tuple[Tensor, Tensor] | None
 
 # ----------------------------------------------------------------------------------------- RoPE
 def rope_tables(positions: Tensor, head_dim: int, max_period: float) -> tuple[Tensor, Tensor]:
-    """cos/sin tables `[T, head_dim // 2]` (float32) for integer `positions[T]`."""
-    freqs = torch.exp(
-        torch.arange(head_dim // 2, device=positions.device, dtype=torch.float32)
-        * (-math.log(max_period) * 2.0 / head_dim)
-    )
-    angles = positions.float()[:, None] * freqs
+    """cos / sin tables `[T, head_dim // 2]` (float32) for integer `positions[T]`."""
+    exponents = torch.arange(head_dim // 2, device=positions.device, dtype=torch.float32) * 2.0 / head_dim
+    angles = positions.float()[:, None] * torch.exp(-math.log(max_period) * exponents)
     return angles.cos(), angles.sin()
 
 
 def apply_rope(x: Tensor, cos: Tensor, sin: Tensor) -> Tensor:
     """Rotate `x[..., T, D]` with interleaved (real, imag) pairs, as in Moshi; float32 math."""
-    xr, xi = x.float().unflatten(-1, (-1, 2)).unbind(-1)
-    return torch.stack((xr * cos - xi * sin, xr * sin + xi * cos), dim=-1).flatten(-2).to(x.dtype)
+    real, imag = x.float().unflatten(-1, (-1, 2)).unbind(-1)
+    return torch.stack((real * cos - imag * sin, real * sin + imag * cos), dim=-1).flatten(-2).to(x.dtype)
 
 
 # ------------------------------------------------------------------------------------ KV cache
@@ -78,7 +75,7 @@ def _window_mask(q_pos: Tensor, k_pos: Tensor, window: int | None) -> Tensor:
     return mask
 
 
-# --------------------------------------------------------------------------------------- layers
+# ------------------------------------------------------------------------- temporal transformer
 class Attention(nn.Module):
     def __init__(self, dim: int, num_heads: int, device=None, dtype=None) -> None:
         super().__init__()
@@ -150,11 +147,10 @@ class Transformer(nn.Module):
         self.layers = nn.ModuleList(TransformerLayer(cfg, device, dtype) for _ in range(cfg.num_layers))
         self.gradient_checkpointing = False
 
-    # -- training / offline -------------------------------------------------------------------
-    def forward(self, x: Tensor, start: int = 0) -> Tensor:
-        """Full causal pass over `x[B, T, D]` (positions `start .. start+T-1`), no cache."""
+    def forward(self, x: Tensor) -> Tensor:
+        """Full causal pass over `x[B, T, D]` (positions `0 .. T-1`), no cache."""
         T = x.shape[1]
-        pos = torch.arange(start, start + T, device=x.device)
+        pos = torch.arange(T, device=x.device)
         rope = self._rope(pos)
         ctx = self.cfg.context
         # SDPA's flash kernel only takes `is_causal`; build a band mask only when it matters.
@@ -166,21 +162,18 @@ class Transformer(nn.Module):
                 x = layer(x, rope, mask)
         return x
 
-    # -- streaming ----------------------------------------------------------------------------
-    def init_cache(self, batch_size: int, capacity: int | None = None, device=None, dtype=None) -> KVCache:
-        cfg = self.cfg
-        norm = self.layers[0].attn_norm.weight
-        device, dtype = device or norm.device, dtype or norm.dtype
-        cap = capacity or cfg.context
-        if cap is None:
+    def init_cache(self, batch_size: int, capacity: int | None = None) -> KVCache:
+        cfg, like = self.cfg, self.layers[0].attn_norm.weight
+        capacity = capacity or cfg.context
+        if capacity is None:
             raise ValueError("a streaming cache needs a capacity (the model has no context)")
-        shape = (cfg.num_layers, batch_size, cfg.num_heads, cap, cfg.head_dim)
+        shape = (cfg.num_layers, batch_size, cfg.num_heads, capacity, cfg.head_dim)
         return KVCache(
-            k=torch.zeros(shape, device=device, dtype=dtype),
-            v=torch.zeros(shape, device=device, dtype=dtype),
-            pos=torch.full((cap,), -1, device=device, dtype=torch.long),
-            offset=torch.zeros((), device=device, dtype=torch.long),
-            window=min(cap, cfg.context or cap),
+            k=like.new_zeros(shape),
+            v=like.new_zeros(shape),
+            pos=torch.full((capacity,), -1, device=like.device, dtype=torch.long),
+            offset=torch.zeros((), device=like.device, dtype=torch.long),
+            window=min(capacity, cfg.context or capacity),
         )
 
     def step(self, x: Tensor, cache: KVCache) -> Tensor:
@@ -203,12 +196,13 @@ class Transformer(nn.Module):
         return x
 
     def _rope(self, pos: Tensor) -> Rope:
-        if not self.cfg.rope:
-            return None
-        return rope_tables(pos, self.cfg.head_dim, self.cfg.max_period)
+        return rope_tables(pos, self.cfg.head_dim, self.cfg.max_period) if self.cfg.rope else None
 
 
 # ---------------------------------------------------------------------------- depth transformer
+DepthCache = tuple[Tensor, Tensor]  # keys / values of every layer and step: [L, B, H, S, Dh] each
+
+
 class DepthAttention(nn.Module):
     def __init__(self, num_steps: int, dim: int, num_heads: int, device=None, dtype=None) -> None:
         super().__init__()
@@ -217,20 +211,20 @@ class DepthAttention(nn.Module):
         self.in_proj = Linear(dim, 3 * dim, **kw)
         self.out_proj = Linear(dim, dim, **kw)
 
-    def forward(self, x: Tensor) -> Tensor:
-        """Step-major `x[S, N, D]`, causal over the steps."""
+    def forward(self, x: Tensor, step: int = 0, cache: tuple[Tensor, Tensor] | None = None) -> Tensor:
+        """Step-major `x[S, N, D]` of steps `step ..`, causal over the steps. Streaming passes one
+        step at a time with this layer's `cache` (`ck / cv [N, H, num_steps, Dh]`), which holds
+        the keys of the steps before it."""
         S, N, D = x.shape
-        q, k, v = self.in_proj(x).view(S, N, 3, self.num_heads, -1).permute(2, 1, 3, 0, 4)
-        out = F.scaled_dot_product_attention(q, k, v, is_causal=True)  # [N, H, S, Dh]
-        return self.out_proj(out.permute(2, 0, 1, 3).reshape(S, N, D))
-
-    def step(self, x: Tensor, s: int, ck: Tensor, cv: Tensor) -> Tensor:
-        """Step `s` for `x[B, D]` against the cache `ck / cv [B, H, S, Dh]`."""
-        q, k, v = self.in_proj.step(x, s).view(x.shape[0], 1, 3, self.num_heads, -1).permute(2, 0, 3, 1, 4)
-        ck[:, :, s : s + 1] = k
-        cv[:, :, s : s + 1] = v
-        out = F.scaled_dot_product_attention(q, ck[:, :, : s + 1], cv[:, :, : s + 1])
-        return self.out_proj.step(out.flatten(1), s)
+        q, k, v = self.in_proj(x, step).view(S, N, 3, self.num_heads, -1).permute(2, 1, 3, 0, 4)  # [N, H, S, Dh]
+        if cache is None:
+            out = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+        else:
+            ck, cv = cache
+            ck[:, :, step : step + S] = k
+            cv[:, :, step : step + S] = v
+            out = F.scaled_dot_product_attention(q, ck[:, :, : step + S], cv[:, :, : step + S])
+        return self.out_proj(out.permute(2, 0, 1, 3).reshape(S, N, D), step)
 
 
 class DepthLayer(nn.Module):
@@ -242,13 +236,9 @@ class DepthLayer(nn.Module):
         self.ffn_norm = make_norm(cfg.norm, cfg.dim, cfg.norm_eps, **kw)
         self.ffn = FFN(cfg.dim, cfg.ffn_hidden, cfg.ffn, num_steps=num_steps, **kw)
 
-    def forward(self, x: Tensor) -> Tensor:
-        x = x + self.attn(self.attn_norm(x))
-        return x + self.ffn(self.ffn_norm(x))
-
-    def step(self, x: Tensor, s: int, ck: Tensor, cv: Tensor) -> Tensor:
-        x = x + self.attn.step(self.attn_norm(x), s, ck, cv)
-        return x + self.ffn.step(self.ffn_norm(x), s)
+    def forward(self, x: Tensor, step: int = 0, cache: tuple[Tensor, Tensor] | None = None) -> Tensor:
+        x = x + self.attn(self.attn_norm(x), step, cache)
+        return x + self.ffn(self.ffn_norm(x), step)
 
 
 class DepthTransformer(nn.Module):
@@ -272,16 +262,14 @@ class DepthTransformer(nn.Module):
                 x = layer(x)
         return x
 
-    def init_cache(self, batch_size: int, num_steps: int | None = None) -> tuple[Tensor, Tensor]:
-        cfg = self.cfg
-        norm = self.layers[0].attn_norm.weight
+    def init_cache(self, batch_size: int, num_steps: int | None = None) -> DepthCache:
+        cfg, like = self.cfg, self.layers[0].attn_norm.weight
         shape = (cfg.num_layers, batch_size, cfg.num_heads, num_steps or self.num_steps, cfg.head_dim)
-        kw = {"device": norm.device, "dtype": norm.dtype}
-        return torch.zeros(shape, **kw), torch.zeros(shape, **kw)
+        return like.new_zeros(shape), like.new_zeros(shape)
 
-    def step(self, x: Tensor, s: int, cache: tuple[Tensor, Tensor]) -> Tensor:
-        """Run step `s` for `x[B, D]`; steps must be taken in order 0, 1, ... within a frame."""
+    def step(self, x: Tensor, s: int, cache: DepthCache) -> Tensor:
+        """Step `s` of `x[1, B, D]`; steps run in order 0, 1, ... within a frame."""
         ck, cv = cache
         for i, layer in enumerate(self.layers):
-            x = layer.step(x, s, ck[i], cv[i])
+            x = layer(x, s, (ck[i], cv[i]))
         return x
