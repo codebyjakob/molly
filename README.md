@@ -48,6 +48,138 @@ Measured on an RTX 3070 with ~6 GB free (the desktop uses the rest):
 | QLoRA, all 16 depth steps, 512 frames | 341 frames/s, 5.6 GiB peak |
 | QLoRA, agent steps only (`--user-weight 0`), 1024 frames | 508 frames/s, 5.5 GiB peak |
 
+## Browser API
+
+`molly.api.create_app(chat, voice=..., role=...)` wraps an already loaded, batch-size-one
+`DuplexChat` in a FastAPI ASGI app. A Modal web function can return this app. Install the
+optional web dependencies and run its CPU-only checks with:
+
+```bash
+uv sync --extra api
+uv run --extra api python tests/test_api.py
+```
+
+During server startup, after loading the model, codec and tokenizer:
+
+```python
+from molly.api import create_app
+from molly.chat import DuplexChat
+
+chat = DuplexChat(lm, mimi, tokenizer)
+web = create_app(
+    chat,
+    voice="/path/to/NATF2.pt",
+    role="You are a wise and friendly teacher. Answer questions or provide advice in a clear and engaging way.",
+)
+# Return web from the Modal ASGI function.
+```
+
+`GET /` serves the basic demo page, and `/static/` serves its JavaScript. The page checks
+`GET /health` and displays server availability. Start unlocks Web Audio, opens `/ws/audio`,
+and waits for the backend's `ready` message before requesting microphone permission. Once
+permission is granted, the page shows Listening and a live microphone level meter, streams
+audio to the model, plays its replies, and displays incremental assistant text. Microphone
+capture continues while the agent speaks. The browser requests automatic gain control,
+noise suppression and echo cancellation off to preserve voice characteristics; browser
+and device support can vary. Use headphones.
+
+Stop cancels playing and scheduled speech, releases the microphone and audio context, and
+closes the connection; it also works while connecting, preparing or waiting for microphone
+permission. A permission response
+that arrives after Stop has its stream released immediately. The page reports busy sessions,
+connection errors, microphone failures and preparation timeouts. Opening the page does not
+open a voice session or request microphone permission.
+
+Run from the repository root. For development, serve each model in a separate terminal:
+
+```bash
+MOLLY_MODEL=base modal serve modal_voice.py
+MOLLY_MODEL=redimnet2 modal serve modal_voice.py
+```
+
+Open the `voice_api` URL printed by each command (at `/`). The shared Modal image includes
+the page and JavaScript because it copies `src/`. The first page load can wait for the GPU
+model to load. Serving requires the `huggingface` Modal secret containing `HF_TOKEN` and
+access to the gated PersonaPlex repository.
+
+`modal_voice.py` owns the browser deployment and its `MOLLY_MODEL`, `MODELS`, `VOICE` and
+`ROLE` settings. `MOLLY_MODEL` defaults to `base`; unknown values are rejected at import time.
+Each selection has its own app name (`molly-voice-<MOLLY_MODEL>`) and endpoint label (the
+selected model name). Checkpoint paths in `MODELS` refer to files in the shared `molly`
+volume, mounted at `/work`:
+
+| `MOLLY_MODEL` | Weights |
+| --- | --- |
+| `base` | Released PersonaPlex base model; no local checkpoint required |
+| `mimi` | PersonaPlex plus `/work/runs/speaker/adapter.safetensors` |
+| `ecapa` | PersonaPlex plus `/work/runs/ecapa/adapter.safetensors` |
+| `redimnet2` | PersonaPlex plus `/work/runs/redimnet2/adapter.safetensors` |
+| `custom` | Full model at `/work/runs/full/model.safetensors` |
+
+The adapter and custom choices require their trained checkpoints to be present. All choices
+use the configured `VOICE` and `ROLE`; the default role is NVIDIA's assistant-role prompt
+above. Start a new session after changing `ROLE` so the new prompt is prefilled. The current
+voice service uses at most one H100 container per model app, with quantization disabled.
+
+For a persistent deployment, select the model in the same way:
+
+```bash
+MOLLY_MODEL=redimnet2 modal deploy modal_voice.py
+```
+
+`modal_app.py` retains the batch-job app (`molly`), its command runner and optional judge;
+`modal run modal_app.py --cmd "..."` works as before. Both import the image and the same
+`molly` and `molly-hf` volumes from `modal_runtime.py`, which is explicitly included in
+their containers. The TEARS clips volume, `.env` handling and judge settings belong to
+the batch app. GPU and serving limits stay beside each function.
+
+`GET /health` checks that the web app is responding. A browser connects to `/ws/audio` by
+WebSocket and waits for the JSON `ready` message, which specifies `sample_rate: 24000`,
+`frame_size: 1920`, `channels: 1` and `sample_format: "float32le"`.
+
+- **Microphone in:** each binary message contains exactly 1920 mono, little-endian float32
+  samples in [-1, 1] (80 ms). The browser resamples to 24 kHz, buffers whole frames and keeps
+  sending silence as well as speech, including while the agent speaks.
+- **Agent out:** binary messages contain audio in the same format; JSON messages shaped
+  `{"type": "text", "text": "..."}` contain text to append. Warm-up may produce no output.
+- **Sessions:** one active conversation per app. A second connection closes with 1013;
+  malformed audio closes with 1003 and model errors with 1011. Each accepted conversation
+  resets the model state, and disconnect cleanup stops the codec. Model work runs on one
+  dedicated thread so HTTP requests remain responsive.
+
+The connection lifecycle is in `src/molly/web/session.js`; `app.js` connects it to the UI.
+`audio.js` owns the microphone's resources, and `capture-worklet.js` reads mono samples on
+the audio thread. `audio-utils.js` converts the context's actual sample rate to 24 kHz with
+a stateful low-pass resampler, buffers exact 1920-sample frames and encodes little-endian
+float32. The meter uses those samples' RMS level on a visual -60 to 0 dBFS scale. Silence is
+sent continuously. Excessive unsent audio ends the session with a retry message, rather
+than allowing an increasing delay. Capture never routes microphone audio to the speakers.
+
+`session.js` routes binary replies to `playback.js`. The playback queue decodes each
+little-endian float32 frame, creates a mono 24 kHz `AudioBuffer`, and schedules it on the
+same audio context used by capture. It starts with 160 ms of buffering and schedules each
+80 ms frame directly after the preceding one. An underrun starts a fresh short buffer.
+If scheduling a frame would put playback more than one second ahead, the queue skips
+speech that has not started yet and buffers the newest received audio, letting any playing
+frame finish. This can skip words during a network stall, but keeps the conversation running
+with bounded playback delay. Web Audio converts the 24 kHz buffer to the output device's rate.
+Stop cancels all active and future sources before closing the context, and old-session
+audio is ignored. A suspended audio
+context or invalid frame ends the session cleanly so stale audio cannot resume later.
+
+Run the dependency-free JavaScript checks with:
+
+```bash
+node --test tests/test_web_*.mjs
+```
+
+The tests use fake chats, sockets and browser audio devices; they do not download models,
+use a GPU or ask for microphone permission. They cover sample rates and anti-aliasing,
+frame encoding, worklet buffer transfer, late permission results, playback scheduling and
+underruns, recovery from delayed audio bursts, queue limits, cleanup and page wiring.
+Passing these checks does not validate a GPU deployment or a real microphone session;
+check the deployed demo separately in Chrome and Safari with headphones.
+
 ## Speaker-aware fine-tuning
 
 Teach the model to answer questions about the user's own voice ("How old do I sound?", "Describe

@@ -22,19 +22,17 @@ from pathlib import Path
 
 import modal
 
+from modal_runtime import HF, WORK, make_image
+
 app = modal.App("molly")
-image = (
-    modal.Image.debian_slim(python_version="3.14")
-    .apt_install("build-essential")  # Triton compiles its launchers (torch.compile)
-    .uv_sync(extras=["speaker", "ecapa", "redimnet2"])
-    .env({"PYTHONPATH": "/root/src", "HF_HOME": "/hf", "PYTHON_CPU_COUNT": "8"})  # process pools: 8 cores
-    .add_local_dir("src", "/root/src")
-)
-WORK = modal.Volume.from_name("molly", create_if_missing=True)  # data/ and runs/
 CLIPS = modal.Volume.from_name("molly-tears", create_if_missing=True)  # the TEARS clips/
-HF = modal.Volume.from_name("molly-hf", create_if_missing=True)  # Hugging Face cache
 JUDGE = "Qwen/Qwen3-30B-A3B-Instruct-2507-FP8"
-judge_image = modal.Image.debian_slim(python_version="3.12").uv_pip_install("vllm==0.11.0").env({"HF_HOME": "/hf"})
+judge_image = (
+    modal.Image.debian_slim(python_version="3.12")
+    .uv_pip_install("vllm==0.11.0")
+    .env({"HF_HOME": "/hf"})
+    .add_local_python_source("modal_runtime")
+)
 
 
 def dotenv(path: str = ".env") -> dict[str, str]:
@@ -45,7 +43,7 @@ def dotenv(path: str = ".env") -> dict[str, str]:
 
 
 @app.function(
-    image=image,
+    image=make_image(),
     gpu="H100",
     cpu=8,
     memory=32768,
