@@ -274,10 +274,10 @@ TIMIT is LDC93S1: `download` fetches an unofficial copy, so its use needs an LDC
 
 `molly speaker eval` plays held-out conversations with the fine-tuned and the base model under
 these conditions: clean, multi-turn, noise, reverb, pitch / tempo probes, TIMIT SA1/SA2 and
-ordinary questions. Answers are parsed by the templates' own phrases; an LLM reads the ones those do
-not explain. Questions about one attribute are scored on it
-(answer rate, accuracy, accuracy of the answers given, macro-F1, off-by-one), against majority-class
-and transcript-only baselines; descriptions are scored only on the attributes they mention
+ordinary questions. An LLM parses every nonempty answer to a voice question. With `--no-llm`,
+the report keeps reply rates, latency and the majority-class baseline. Questions about one attribute
+are scored on it (answer rate, accuracy, accuracy of the answers given, macro-F1, off-by-one)
+against majority-class and transcript-only baselines. Descriptions are scored on the attributes they mention
 (precision, against the majority label on the same attributes), so skipping one is fine. It also
 reports how often the model answers at all, claims and BERTScore on descriptions, consistency across
 clips, whether the probes move the right attribute, unprompted voice comments, fairness by group,

@@ -10,6 +10,7 @@ embeddings. Comparable across encoders, and cheap enough to run before choosing 
 
 from __future__ import annotations
 
+import json
 from collections import defaultdict
 from pathlib import Path
 
@@ -20,7 +21,7 @@ import torch.nn.functional as F
 from ..config import FRAME_RATE
 from ..data import TokenDataset
 from ..speaker_embedding import SpeakerConfig
-from ..speaker_encoders import ENCODERS
+from ..speaker_encoders import ENCODERS, WindowedEncoder
 from .embed import token_datasets
 from .plan import load_plans
 from .profiles import load_profiles
@@ -86,13 +87,19 @@ def probe(data: str | Path, specs: list[str], heard: tuple[float, ...] = (1.0, 3
     report = {}
     for spec in specs:
         cfg = SpeakerConfig.parse(spec)
-        source, warmup = f"speaker_emb/{cfg.name}", ENCODERS[cfg.encoder](**cfg.options).warmup
+        source = f"speaker_emb/{cfg.name}"
         rows = defaultdict(list)  # (seconds, split) -> [(embedding, labels, speaker)]
         for ds in datasets:
+            if not len(ds):
+                continue
             try:
                 ds.frames(source)
             except FileNotFoundError:
                 continue
+            warmup = json.loads((ds.path / f"{source}.json").read_text()).get("warmup")
+            if warmup is None:  # the older cache format omitted it
+                encoder = ENCODERS[cfg.encoder]
+                warmup = encoder(**cfg.options).warmup if issubclass(encoder, WindowedEncoder) else encoder.warmup
             for i, meta in enumerate(ds.meta):
                 plan, embeddings = plans[meta["id"]], ds.dialogue(i, source)
                 for seconds in heard:
@@ -124,7 +131,7 @@ def _scores(train: list, dev: list, vocab: dict[str, list[str]]) -> dict | None:
             "macro_f1": macro_f1(pred, true),
             "majority": float((true == majority).mean()),
         }
-    mean_of = lambda key: float(np.mean([s[key] for s in attributes.values()]))
+    mean_of = lambda key: float(np.mean([s[key] for s in attributes.values()])) if attributes else None
     return {
         "conversations": [len(train), len(dev)],
         "accuracy": mean_of("accuracy"),
@@ -143,9 +150,10 @@ def print_report(report: dict) -> None:
                 print(f"  after {heard:>4}: too few conversations")
                 continue
             eer = "-" if r["identity_eer"] is None else f"{r['identity_eer']:.3f}"
+            metric = lambda name, row=r: "-" if row[name] is None else f"{row[name]:.3f}"
             print(
-                f"  after {heard:>4}: accuracy {r['accuracy']:.3f} (majority {r['majority']:.3f}) "
-                f"macro-F1 {r['macro_f1']:.3f}, identity EER {eer}  [{r['conversations'][1]} dev conversations]"
+                f"  after {heard:>4}: accuracy {metric('accuracy')} (majority {metric('majority')}) "
+                f"macro-F1 {metric('macro_f1')}, identity EER {eer}  [{r['conversations'][1]} dev conversations]"
             )
             for name, s in r["attributes"].items():
                 print(f"      {name:16s} {s['accuracy']:.3f} ({s['majority']:.3f})  F1 {s['macro_f1']:.3f}")

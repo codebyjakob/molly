@@ -51,7 +51,7 @@ from .lora import lora_disabled, lora_layers
 from .loss import duplex_loss
 from .prompts import DEFAULT_ROLE, build_system_prompt, wrap_system_tags
 from .simulate import Conversation, Simulated, Simulator, Timing, Turn
-from .speaker_encoders import WavLM
+from .speaker_encoders import FRAME, WavLM
 from .tts import TTSJob, synthesize
 
 OPENAUDIOBENCH = "baichuan-inc/OpenAudioBench"
@@ -118,11 +118,15 @@ def reply_segments(sim: Simulated, lead: int = 3) -> list[tuple[int, int]]:
 
 
 # ------------------------------------------------------------------------------ loss and drift
-def _kl(head, base: torch.Tensor, tuned: torch.Tensor, chunk: int = 1024) -> torch.Tensor:
+def _kl(lm: DuplexLM, head, base: torch.Tensor, tuned: torch.Tensor, chunk: int = 1024) -> torch.Tensor:
     """Summed KL(base || tuned) of `head` logits over the rows of `base` / `tuned`."""
     total = torch.zeros((), device=base.device)
+    if not len(base):
+        return total
     for b, t in zip(base.split(chunk), tuned.split(chunk), strict=True):
-        lb, lt = head(b).float().log_softmax(-1), head(t).float().log_softmax(-1)
+        with lora_disabled(lm):
+            lb = head(b).float().log_softmax(-1)
+        lt = head(t).float().log_softmax(-1)
         total += (lb.exp() * (lb - lt)).sum()
     return total
 
@@ -138,7 +142,7 @@ def loss_and_drift(lm: DuplexLM, data, batches: int = 64, seq_len: int = 1024, s
     semantic_head = lambda h: lm.depth.heads(h[None])[0]  # depth step 0
     for _ in range(batches):
         batch = data.sample(1, seq_len, rng, None if lm.speaker is None else lm.speaker.source).to(lm.device)
-        with torch.autocast(lm.device.type, torch.bfloat16):
+        with torch.autocast(lm.device.type, torch.bfloat16, enabled=lm.device.type == "cuda"):
             tuned = lm(batch.codes, batch.loss_mask, steps, batch.prompt, batch.speaker)
             loss = duplex_loss(lm, tuned)
             for name in ("text", "agent_semantic", "agent_acoustic"):
@@ -148,8 +152,10 @@ def loss_and_drift(lm: DuplexLM, data, batches: int = 64, seq_len: int = 1024, s
                     base = lm(batch.codes, batch.loss_mask, steps)
                 text, sem = base.text_valid.flatten(), base.audio_valid[0]
                 h = base.text_hidden.flatten(0, 1)
-                sums["kl_text"] += _kl(lm.text_head, h[text], tuned.text_hidden.flatten(0, 1)[text]).item()
-                sums["kl_semantic"] += _kl(semantic_head, base.audio_hidden[0][sem], tuned.audio_hidden[0][sem]).item()
+                sums["kl_text"] += _kl(lm, lm.text_head, h[text], tuned.text_hidden.flatten(0, 1)[text]).item()
+                sums["kl_semantic"] += _kl(
+                    lm, semantic_head, base.audio_hidden[0][sem], tuned.audio_hidden[0][sem]
+                ).item()
                 sums["frames"] += text.sum().item()
                 sums["semantic_frames"] += sem.sum().item()
     if drift:
@@ -184,25 +190,32 @@ def qa_correct(reply: str, answers: list[str]) -> bool:
 def turn_taking(sims: list[Simulated], timing: Timing = Timing()) -> dict[str, float]:
     """Latency from the end of each user turn to the agent's first word (negative: it started
     while the user was talking), the share of user speech the agent talks over, replies cut at
-    `timing.max_reply`, and turns without any reply."""
+    `timing.max_reply`, and turns without any reply. A reply the frame limit cut off (`Simulated.cut`)
+    counts only for what it settled: its latency and that it was answered, if it started."""
     latency, overlap, runaway, silent = [], [], [], []
     cap = int(timing.max_reply * FRAME_RATE)
     for sim in sims:
+        if not sim.turns:
+            continue
         talk = speaking(sim.codes[0])
-        for start, end, reply_end in sim.turns:
+        for k, (start, end, reply_end) in enumerate(sim.turns, 1):
+            cut = sim.cut and k == len(sim.turns)
             words = np.flatnonzero(sim.codes[0, start:reply_end] > TEXT_PAD)
-            silent.append(len(words) == 0)
             if len(words):
                 latency.append((start + words[0] - end) / FRAME_RATE)
+            if len(words) or not cut:  # (a cut-off silence might still have become an answer)
+                silent.append(len(words) == 0)
             overlap.append(talk[start:end].mean() if end > start else 0.0)
-            runaway.append(reply_end - end >= cap)
+            if not cut:  # (nor is it known whether a cut-off reply would have run on)
+                runaway.append(reply_end - end >= cap)
     pct = lambda q: float(np.percentile(latency, q)) if latency else float("nan")
+    mean = lambda x: float(np.mean(x)) if x else float("nan")
     return {
         "latency_median_s": pct(50),
         "latency_p90_s": pct(90),
-        "overlap": float(np.mean(overlap)),
-        "runaway": float(np.mean(runaway)),
-        "unanswered": float(np.mean(silent)),
+        "overlap": mean(overlap),
+        "runaway": mean(runaway),
+        "unanswered": mean(silent),
     }
 
 
@@ -232,6 +245,8 @@ class XVectors:
 
     @torch.no_grad()
     def __call__(self, wav16k: np.ndarray) -> torch.Tensor:
+        if (missing := WavLM.MIN_FRAMES * FRAME - len(wav16k)) > 0:
+            wav16k = np.pad(wav16k, (0, missing))
         return self.wavlm.embed_clips(torch.from_numpy(wav16k).float().to(self.device)[None])[0].cpu()
 
 
@@ -245,6 +260,8 @@ def speech_quality(
 
     texts, clips = [], []
     for sim in sims:
+        if not sim.turns:
+            continue
         audio = decode_agent(mimi, sim)
         for a, b in reply_segments(sim):
             text = agent_text(tokenizer, sim.codes[0, a:b])
@@ -362,31 +379,34 @@ def _run_model(cfg: EvalConfig, tasks: set[str], qa: dict, role_audio: list, mim
     fresh simulator / chat each: its CUDA graph captures that variant. The LM is freed on return,
     for the scorers."""
     lm = load_inference_lm(cfg.repo, cfg.device, adapter=cfg.adapter)
-    report: dict = {}
+    variants = ("finetuned", "base") if cfg.adapter else ("base",)
+    report: dict = {name: {} for name in variants}
     if "loss" in tasks and cfg.data:
         report["loss"] = loss_and_drift(lm, open_tokens(cfg.data), cfg.loss_batches, cfg.seq_len, cfg.seed)
-    voice = preset_voice_codes(lm, personaplex_voices(cfg.repo) / f"{cfg.voice}.pt")
-    prompt = lambda role: build_system_prompt(voice, tokenizer.encode(wrap_system_tags(role)))
     sims: dict[str, list[Simulated]] = defaultdict(list)
     role_replies: dict[str, list[str]] = {}
-    for name in ("finetuned", "base") if cfg.adapter else ("base",):
-        report[name] = {}
+    if not (qa or role_audio or cfg.full_duplex_bench):
+        return report, sims, role_replies, None
+    voice = preset_voice_codes(lm, personaplex_voices(cfg.repo) / f"{cfg.voice}.pt")
+    prompt = lambda role: build_system_prompt(voice, tokenizer.encode(wrap_system_tags(role)))
+    for name in variants:
         with lora_disabled(lm) if name == "base" else nullcontext():
-            capacity = 192 + int((TIMING.max_reply + 15) * FRAME_RATE)
-            sim = Simulator(lm, mimi, cfg.batch_size, capacity, timing=TIMING)
-            for qa_name, items in qa.items():
-                done = play(sim, prompt(cfg.role), [load_audio(path) for path, _, _ in items], cfg.seed)
-                replies = [agent_text(tokenizer, s.codes[0]) for s in done]
-                accuracy = np.mean([qa_correct(r, answers) for r, (_, _, answers) in zip(replies, items, strict=True)])
-                report[name][f"qa_{qa_name}"] = float(accuracy)
-                sims[name] += done
-            if role_audio:
-                scenarios = zip(ROLE_SCENARIOS, role_audio, strict=True)
-                done = [play(sim, prompt(role), [wav], cfg.seed)[0] for (role, _), wav in scenarios]
-                role_replies[name] = [agent_text(tokenizer, s.codes[0]) for s in done]
-                sims[name] += done
-            del sim
-            mimi.stop_streaming()
+            if qa or role_audio:
+                capacity = 192 + int((TIMING.max_reply + 15) * FRAME_RATE)
+                sim = Simulator(lm, mimi, cfg.batch_size, capacity, timing=TIMING)
+                for qa_name, items in qa.items():
+                    done = play(sim, prompt(cfg.role), [load_audio(path) for path, _, _ in items], cfg.seed)
+                    replies = [agent_text(tokenizer, s.codes[0]) for s in done]
+                    correct = [qa_correct(r, answers) for r, (_, _, answers) in zip(replies, items, strict=True)]
+                    report[name][f"qa_{qa_name}"] = float(np.mean(correct))
+                    sims[name] += done
+                if role_audio:
+                    scenarios = zip(ROLE_SCENARIOS, role_audio, strict=True)
+                    done = [play(sim, prompt(role), [wav], cfg.seed)[0] for (role, _), wav in scenarios]
+                    role_replies[name] = [agent_text(tokenizer, s.codes[0]) for s in done]
+                    sims[name] += done
+                del sim
+                mimi.stop_streaming()
             if cfg.full_duplex_bench:
                 chat = DuplexChat(lm, mimi, tokenizer)
                 fdb_out = Path(cfg.out) / "full_duplex_bench" / name
@@ -408,7 +428,9 @@ def evaluate(cfg: EvalConfig) -> dict:
     qa = {name: load_spoken_qa(name, cfg.qa_limit) for name in QA_SETS} if tasks & {"qa", "duplex", "speech"} else {}
     roles = "roles" in tasks and cfg.llm and cfg.adapter
     role_audio = _role_audio(out, load_spoken_qa(QA_SETS[0], 1)[0]) if roles else []
-    mimi, tokenizer = load_mimi(cfg.repo, device=cfg.device), load_text_tokenizer(cfg.repo)
+    mimi, tokenizer = None, None
+    if qa or role_audio or cfg.full_duplex_bench:
+        mimi, tokenizer = load_mimi(cfg.repo, device=cfg.device), load_text_tokenizer(cfg.repo)
     report, sims, role_replies, voice = _run_model(cfg, tasks, qa, role_audio, mimi, tokenizer)
     report = {"config": asdict(cfg), **report}
     torch.cuda.empty_cache()
@@ -418,7 +440,7 @@ def evaluate(cfg: EvalConfig) -> dict:
     if "duplex" in tasks:
         for name, done in sims.items():
             report[name]["duplex"] = turn_taking(done, TIMING)
-    if "speech" in tasks:
+    if "speech" in tasks and sims:
         asr, encoder = ASR(device=cfg.device), XVectors(cfg.device)
         voice_wav = mimi.decode(voice[None].to(mimi.device))[0, 0].float().cpu().numpy()
         heard = {}

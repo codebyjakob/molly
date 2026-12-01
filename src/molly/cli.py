@@ -29,8 +29,7 @@ def _start_chat(args, max_frames: int | None = None):
     sampling = SamplingConfig.greedy() if args.greedy else SamplingConfig()
     mimi, tokenizer = load_mimi(args.repo, device=args.device), load_text_tokenizer(args.repo)
     graphs = False if args.no_cuda_graph else None
-    capacity = min(lm.cfg.temporal.context, max_frames) if max_frames else None
-    chat = DuplexChat(lm, mimi, tokenizer, sampling, capacity=capacity, cuda_graph=graphs)
+    chat = DuplexChat(lm, mimi, tokenizer, sampling, capacity=max_frames, cuda_graph=graphs)
     voice = Path(args.voice)
     if not voice.exists():
         voice = personaplex_voices(args.repo) / args.voice
@@ -199,8 +198,9 @@ def load_dotenv(path: str | Path = ".env") -> None:
     if path.is_file():
         for line in path.read_text().splitlines():
             key, sep, value = line.strip().partition("=")
+            key = key.removeprefix("export ").strip()
             if sep and key and not key.startswith("#"):
-                os.environ.setdefault(key.removeprefix("export ").strip(), value.strip().strip("'\""))
+                os.environ.setdefault(key, value.strip().strip("'\""))
 
 
 def main() -> None:

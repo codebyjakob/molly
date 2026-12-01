@@ -1,7 +1,6 @@
 """What the simulated user asks and what the agent answers.
 
-Answers are verbalized from the labels with templates, never by an LLM, so every answer states
-exactly the labelled facts (and the evaluation can parse them back). Questions vary a lot more:
+Templates turn speaker labels into scripted training answers that state the labelled facts.
 `TextBank.generate` asks an LLM for paraphrases of each question type, for ordinary questions and
 for multi-turn conversations, and holds out 20% of each (by hash) for the test split.
 """

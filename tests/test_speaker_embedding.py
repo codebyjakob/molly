@@ -32,7 +32,7 @@ from molly.prompts import build_system_prompt
 from molly.sampling import SamplingConfig
 from molly.speaker.embed import embed_dataset
 from molly.speaker_embedding import SpeakerConfig, SpeakerEmbedding, SpeakerInput, attach_speaker_
-from molly.speaker_encoders import ENCODERS, FRAME, WindowedEncoder, register
+from molly.speaker_encoders import CARD, ENCODERS, FRAME, MimiLatents, WindowedEncoder, register
 
 
 @register("toy")
@@ -82,9 +82,10 @@ def _zeros(device: str) -> torch.Tensor:
 
 
 def _to_16k(pcm: torch.Tensor) -> torch.Tensor:
-    """24 kHz frames `[B, N, 1920]` -> 16 kHz `[B, N, 1280]`, as a stream resamples them."""
-    resample = StreamResampler(pcm.shape[0], FRAME_SIZE)
-    return torch.stack([torch.from_numpy(resample(pcm[:, n])) for n in range(pcm.shape[1])], 1)
+    """Use the same offline 16 kHz resampling as the cached training audio."""
+    from molly.speaker.user_audio import to_16k
+
+    return torch.stack([torch.from_numpy(to_16k(row.numpy())).float() / 32767 for row in pcm])
 
 
 def _frames(speaker: SpeakerEmbedding, codes: torch.Tensor, pcm: torch.Tensor) -> torch.Tensor:
@@ -127,6 +128,15 @@ def test_spec() -> None:
 
 
 # ------------------------------------------------------------------------------------ encoders
+def test_invalid_mimi_codes() -> None:
+    latents = MimiLatents(None)
+    codes = torch.full((2, 8), CARD)
+    codes[0, ::2] = -1
+    codes[1, 4] = 17
+    assert torch.equal(latents(codes)[0], torch.zeros_like(latents.table[0]))
+    assert torch.equal(latents(codes)[1], latents.table[4 * CARD + 17])
+
+
 @torch.no_grad()
 def test_encoders(device: str, specs: list[str]) -> None:
     """Each encoder is causal, and stepping it frame by frame gives its parallel pass."""
@@ -173,7 +183,8 @@ def test_streamed_embedding(device: str, specs: list[str]) -> None:
         teacher = speaker(SpeakerInput(_frames(speaker, codes, pcm), _zeros(device)), _zeros(device), 24)
         state = speaker.init_state(2, 24)
         streamed = torch.cat([speaker.step(codes[:, n].to(device), pcm[:, n], state) for n in range(24)], 1)
-        assert torch.allclose(streamed, teacher, atol=1e-4), (spec, (streamed - teacher).abs().max())
+        tol = 5e-4 if speaker.encoder.reads == "audio" else 1e-4  # the offline cache is int16
+        assert torch.allclose(streamed, teacher, atol=tol), (spec, (streamed - teacher).abs().max())
 
 
 @torch.no_grad()
@@ -312,13 +323,14 @@ def test_stream_resampler() -> None:
     offline = soxr.resample(wav, 24_000, 16_000)
     lag = int(np.argmax([offline[: 300 * FRAME] @ streamed[k : k + 300 * FRAME] for k in range(2 * FRAME)]))
     assert np.abs(streamed[lag : lag + 300 * FRAME] - offline[: 300 * FRAME]).max() < 1e-3, lag
-    assert lag <= FRAME, lag
+    assert lag == FRAME * resample.delay_frames, lag
 
 
 if __name__ == "__main__":
     device = sys.argv[1] if len(sys.argv) > 1 else "cpu"
     specs = SPECS + (PRETRAINED if "pretrained" in sys.argv[2:] else [])
     test_spec()
+    test_invalid_mimi_codes()
     test_stream_resampler()
     test_encoders(device, specs)
     test_timing(device)

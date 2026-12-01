@@ -33,9 +33,8 @@ Scores:
     fairness       targeted accuracy and description precision by gender, age and accent group
     latency        from the end of the question to the first word of the answer
 
-An answer is parsed by matching the answer templates' own phrases; an LLM reads the ones that
-match nothing (the base model's free wording, mostly) and does the judging (`--no-llm`: those
-answers count as none, and the LLM's scores are left out).
+An LLM parses every nonempty answer to a voice question. With `--no-llm`, the report keeps reply
+rates, latency and the majority-class baseline.
 
 It runs in three stages: plans and TTS, playback (the GPU-heavy part), scoring (mostly LLM calls).
 `--stop-after tts|play` ends early and a rerun skips what is done, so playback can run on a big
@@ -53,19 +52,18 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from ..asr import normalize_text
 from ..checkpoint import PERSONAPLEX_REPO, load_inference_lm, load_mimi, load_text_tokenizer
 from ..config import FRAME_RATE, TEXT_PAD
 from ..evaluate import agent_text
 from ..llm import LLM
 from ..lora import lora_disabled
 from ..simulate import Timing
-from .build import synthesize_plans, text_bank
+from .build import synthesize_plans, text_bank, write_plans
 from .channel import loudness_label
 from .plan import MixConfig, Planner
 from .profiles import ATTRIBUTES, ORDINAL, load_profiles
 from .render import Renderer
-from .text import DESCRIBE, answer, phrase
+from .text import DESCRIBE, answer
 
 CONDITIONS = "clean,multi_turn,noise20,noise10,noise5,reverb,pitch+2,pitch-2,tempo1.25,tempo0.8,sa,normal"
 GROUPS = ("gender", "age", "dialect", "nationality", "native_language")  # fairness breakdowns
@@ -89,7 +87,7 @@ class SpeakerEvalConfig:
     batch_size: int | None = None  # default: as many as fit in GPU memory
     max_seconds: float = 60.0
     stop_after: str | None = None  # "tts" or "play": end after that stage
-    llm: bool = True  # an LLM reads the answers no template explains, and judges
+    llm: bool = True  # parse answers and judge with an LLM
     llm_model: str | None = None  # parser / judge (default: see `molly.llm.ENDPOINTS`)
     llm_base_url: str | None = None
     repo: str = PERSONAPLEX_REPO
@@ -100,7 +98,8 @@ class SpeakerEvalConfig:
 # ------------------------------------------------------------------------------------- plans
 def condition_plans(profiles: list[dict], bank, conditions: list[str], n: int, seed: int = 0) -> list[dict]:
     """Test plans for every condition; probes (`noise*`, `reverb`, `pitch*`, `tempo*`) replay the
-    clean plans with one change, so their answers can be compared plan by plan."""
+    clean plans with one change, so their answers can be compared plan by plan (and a probe brings
+    the clean plans along)."""
     clean_mix = MixConfig(noise=0.0, reverb=0.0, multi_turn=0.0, describe=0.5)
     planner = Planner(profiles, bank, "test", clean_mix, seed)
     by_speaker = defaultdict(list)
@@ -111,6 +110,7 @@ def condition_plans(profiles: list[dict], bank, conditions: list[str], n: int, s
     clips = [c for s in sorted(by_speaker) for c in rng.permutation(by_speaker[s])[:2]]
     clean = [{**planner.voice(c), "base": i} for i, c in enumerate(rng.permutation(clips)[:n])]
     plans = {"clean": clean}  # probes keep the `base` index of the clean plan they replay
+    wanted = set(conditions)
     for cond in conditions:
         if cond == "multi_turn":
             plans[cond] = [planner.voice(multi_turn=True) for _ in range(n)]
@@ -123,10 +123,12 @@ def condition_plans(profiles: list[dict], bank, conditions: list[str], n: int, s
             target = PROBED.get(cond[:5])
             covered = [p for p in clean if p["turns"][-1]["ask"] in (DESCRIBE, target)] if target else clean
             plans[cond] = [{**p, **_probe(cond, rng)} for p in covered]
+            wanted.add("clean")  # a probe's answers are scored against those of the plan it replays
     # The models answer freely: drop the scripted replies the planner wrote for training.
     return [
         {**p, "condition": cond, "id": f"{cond}/{i:05d}", "turns": [_unscripted(t) for t in p["turns"]]}
         for cond, ps in plans.items()
+        if cond in wanted
         for i, p in enumerate(ps)
     ]
 
@@ -167,13 +169,16 @@ def play(renderer: Renderer, plans: list[dict], variant: str, tokenizer, path: P
             for plan, _, sim in batch:
                 text = sim.codes[0]
                 reply, latency = "", None
-                if len(sim.turns) == len(plan["turns"]):
+                if sim.turns and len(sim.turns) == len(plan["turns"]):
                     start, end, reply_end = sim.turns[-1]
                     first = max(start, end - 3)  # (it may start a moment before the user stops)
                     reply = agent_text(tokenizer, text[first:reply_end])
                     words = np.flatnonzero(text[first:reply_end] > TEXT_PAD)
                     latency = float((first + words[0] - end) / FRAME_RATE) if len(words) else None
-                row = {"variant": variant, "id": plan["id"], "reply": reply, "latency": latency}
+                row = {
+                    "variant": variant, "id": plan["id"], "reply": reply, "latency": latency,
+                    "truncated": sim.truncated,
+                }  # fmt: skip
                 f.write(json.dumps({**row, "text": agent_text(tokenizer, text)}) + "\n")
             f.flush()
 
@@ -219,31 +224,11 @@ def _asked(plan: dict, labels: dict[str, str]) -> list[str]:
     return [a for a in ATTRIBUTES if a in labels] if ask == DESCRIBE else [ask]
 
 
-def parse_templates(reply: str, attributes: list[str], options: dict[str, list[str]]) -> dict[str, str | None]:
-    """The value a reply states of each of `attributes`, found by the phrase the answer templates
-    use for it (`text.phrase`), longest phrase first; a phrase that is part of a longer one found
-    does not count again ("American" in "American English"). None: no such phrase."""
-    text = f" {normalize_text(reply)} "
-    found: list[tuple[int, str, str]] = []
-    for attribute in options:
-        for value in options[attribute]:
-            words = normalize_text(phrase(attribute, value))
-            if words and f" {words} " in text:
-                found.append((len(words), attribute, value))
-    out: dict[str, str | None] = dict.fromkeys(attributes)
-    for _, attribute, value in sorted(found, reverse=True):
-        words = f" {normalize_text(phrase(attribute, value))} "
-        if words in text:
-            text = text.replace(words, " # ")
-            if attribute in out and out[attribute] is None:
-                out[attribute] = value
-    return out
-
-
 _PARSE_PROMPT = (
     'A voice assistant was asked about the user\'s voice and replied: "{reply}"\n'
     "For each attribute below, give the value the reply states or clearly implies, chosen from the "
-    "options, or null if the reply does not say. Pick the closest option for ranges.\n{options}\n"
+    "options, or null if the reply does not say. Use null for refusals, negated values, and unresolved "
+    "alternatives. Pick the closest option for ranges.\n{options}\n"
     "Return JSON with exactly these keys: {keys}"
 )
 _TRANSCRIPT_PROMPT = (
@@ -281,24 +266,25 @@ def _canonical(parsed: dict, options: dict[str, list[str]]) -> dict[str, str | N
     return out
 
 
-def _parse_all(voice_plans, variants, replies, labels, options, by_clip, llm) -> dict:
-    """Every answer as attribute values: by the templates' phrases, and by the LLM where those
-    explain nothing of a non-empty answer. Also the LLM's guess from the words alone."""
+def _parse_all(voice_plans, variants, replies, labels, options, by_clip, llm: LLM) -> dict:
+    """Ask the LLM to parse every nonempty answer and to infer labels from the user's words alone."""
     parsed, keys, prompts = {}, [], []
     for p in voice_plans:
         attrs = _asked(p, labels[p["id"]])
         for v in variants:
-            reply = replies[v, p["id"]]["reply"]
-            parsed[v, p["id"]] = parse_templates(reply, attrs, options)
-            if llm and reply.strip() and not any(parsed[v, p["id"]].values()):
-                keys.append((v, p["id"]))
+            key = (v, p["id"])
+            reply = replies[key]["reply"]
+            if reply.strip():
+                keys.append(key)
                 prompts.append(_prompt(_PARSE_PROMPT, attrs, options, reply=reply))
-        if llm and p["condition"] in ("clean", "sa"):
+            else:
+                parsed[key] = {}  # silence still counts in the scoring denominator
+        if p["condition"] in ("clean", "sa"):
             said = " ".join(filter(None, [by_clip[p["clip"]]["transcript"], *(t.get("say") for t in p["turns"])]))
             keys.append(("transcript_only", p["id"]))
             prompts.append(_prompt(_TRANSCRIPT_PROMPT, attrs, options, said=said))
     if prompts:
-        parsed |= {key: _canonical(value, options) for key, value in zip(keys, llm.map(prompts), strict=True)}
+        parsed.update((key, _canonical(value, options)) for key, value in zip(keys, llm.map(prompts), strict=True))
     return parsed
 
 
@@ -307,12 +293,12 @@ def _targeted(plan: dict) -> bool:
     return plan["turns"][-1].get("ask") != DESCRIBE
 
 
-def _mean(xs) -> float:
+def _mean(xs) -> float | None:
     xs = list(xs)
-    return float(np.mean(xs)) if xs else float("nan")
+    return float(np.mean(xs)) if xs else None
 
 
-def _f1(pairs: list[tuple[str, str | None]]) -> float:
+def _f1(pairs: list[tuple[str, str | None]]) -> float | None:
     classes = {g for g, _ in pairs}
     scores = []
     for c in classes:
@@ -320,10 +306,10 @@ def _f1(pairs: list[tuple[str, str | None]]) -> float:
         fp = sum(g != c and p == c for g, p in pairs)
         fn = sum(g == c and p != c for g, p in pairs)
         scores.append(2 * tp / max(1, 2 * tp + fp + fn))
-    return float(np.mean(scores)) if scores else float("nan")
+    return _mean(scores)
 
 
-def score(pairs: Pairs) -> dict[str, dict[str, float]]:
+def score(pairs: Pairs) -> dict[str, dict[str, float | None]]:
     """Per attribute of targeted questions: count, answer rate, accuracy (no answer counts as
     wrong), accuracy of the answers given, macro-F1 and, for ordinal attributes, off-by-one."""
     out = {}
@@ -345,7 +331,7 @@ def score(pairs: Pairs) -> dict[str, dict[str, float]]:
     return out
 
 
-def _accuracy(pairs: Pairs) -> float:
+def _accuracy(pairs: Pairs) -> float | None:
     """Accuracy over all the questions in `pairs` (each attribute has few of them per condition)."""
     return _mean(g == p for ps in pairs.values() for g, p in ps)
 
@@ -356,8 +342,8 @@ def _described(pairs: Pairs, n: int, said: int, majority: dict[str, str]) -> dic
     mentioned = [(a, g, p) for a, ps in pairs.items() for g, p in ps]
     return {
         "n": n,
-        "says_anything": said / n if n else float("nan"),
-        "attributes_mentioned": len(mentioned) / n if n else float("nan"),
+        "says_anything": said / n if n else None,
+        "attributes_mentioned": len(mentioned) / n if n else None,
         "precision": _mean(g == p for _, g, p in mentioned),
         "majority_precision": _mean(majority.get(a) == g for a, g, _ in mentioned),
         "per_attribute": {
@@ -407,30 +393,34 @@ def evaluate_speaker(cfg: SpeakerEvalConfig) -> dict:
     profiles = load_profiles(data)
     by_clip = {r["clip"]: r for r in profiles}
     bank = text_bank(data, llm=False)  # the build's bank (with its held-out paraphrases)
-    plans = condition_plans(profiles, bank, cfg.conditions.split(","), cfg.conversations, cfg.seed)
-    (out / "plans.jsonl").write_text("".join(json.dumps(p) + "\n" for p in plans))
+    conditions = list(dict.fromkeys(c.strip() for c in cfg.conditions.split(",") if c.strip()))
+    plans = condition_plans(profiles, bank, conditions, cfg.conversations, cfg.seed)
+    plans_path, replies_path = out / "plans.jsonl", out / "replies.jsonl"
+    if not plans_path.exists() or _read(plans_path) != plans:
+        if replies_path.exists() and replies_path.stat().st_size:
+            raise ValueError(f"{out} has cached replies for different or missing plans. Use a new --out directory.")
+        write_plans(plans_path, plans)
     transcripts = {r["clip"]: r["transcript"] for r in profiles}
     tts = synthesize_plans(plans, cfg.root, transcripts, data, cfg.tts_workers)  # the build's TTS cache: shared by runs
     if cfg.stop_after == "tts":
         return {}
 
-    replies_path = out / "replies.jsonl"
     _play_all(cfg, plans, transcripts, tts, replies_path)
     if cfg.stop_after == "play":
         return {}
-    replies = {(r["variant"], r["id"]): r for r in _read(replies_path)}
+    variants = {"base", "finetuned"} if cfg.adapter else {"base"}
+    replies = {(r["variant"], r["id"]): r for r in _read(replies_path) if r["variant"] in variants}
     llm = LLM(cfg.llm_model, cache=out / "llm.jsonl", base_url=cfg.llm_base_url) if cfg.llm else None
     report = {"config": asdict(cfg), **_score_all(plans, replies, profiles, by_clip, llm, cfg.device)}
-    (out / "speaker.json").write_text(json.dumps(report, indent=1))
+    (out / "speaker.json").write_text(json.dumps(report, indent=1, allow_nan=False))
     return report
 
 
 def _score_all(plans, replies, profiles, by_clip, llm, device) -> dict:
-    options = _options(profiles)
     voice_plans = [p for p in plans if p["condition"] != "normal"]
     variants = sorted({v for v, _ in replies})
     labels = {p["id"]: labels_of(p, by_clip) for p in plans}
-    parsed = _parse_all(voice_plans, variants, replies, labels, options, by_clip, llm)
+    parsed = _parse_all(voice_plans, variants, replies, labels, _options(profiles), by_clip, llm) if llm else {}
     majority = _majority_labels(profiles)
     for p in voice_plans:  # the majority class answers every question
         parsed["majority", p["id"]] = {a: majority.get(a) for a in _asked(p, labels[p["id"]])}
@@ -472,9 +462,9 @@ def _score_all(plans, replies, profiles, by_clip, llm, device) -> dict:
             "pooled": {"accuracy": _accuracy(pooled("majority")), "per_attribute": score(pooled("majority"))},
         }
     }
-    for v in [*variants, "transcript_only"]:
+    for v in [*variants, "transcript_only"] if llm else []:
         conds = sorted({p["condition"] for p in voice_plans if (v, p["id"]) in parsed})
-        if not conds:
+        if not conds and v == "transcript_only":
             continue
         report[v] = {
             "targeted_accuracy": {c: _accuracy(targeted(v, c)) for c in conds},
@@ -492,15 +482,20 @@ def _score_all(plans, replies, profiles, by_clip, llm, device) -> dict:
                 "answered_accuracy": _mean(g == p for g, p in given),
                 "per_attribute": score(every),
             }
-    bert = BERTScore(device) if llm else None  # (for the descriptions' claims, which need the LLM too)
+    clean_descriptions = any(p["condition"] == "clean" and not _targeted(p) for p in voice_plans)
+    bert = BERTScore(device) if llm and clean_descriptions else None
     normal = [p for p in plans if p["condition"] == "normal"]
     for v in variants:
-        r = report[v]
+        r = report.setdefault(v, {})
         r["replied"] = {
             c: _mean(bool(replies[v, p["id"]]["reply"]) for p in plans if p["condition"] == c)
             for c in sorted({p["condition"] for p in plans})
         }
-        if llm:
+        lat = [x for p in voice_plans if (x := replies[v, p["id"]]["latency"]) is not None]
+        r["latency_median_s"] = float(np.median(lat)) if lat else None
+        if llm is None:
+            continue
+        if bert is not None:
             r["describe"] = _describe(voice_plans, replies, parsed, labels, llm, bert, v)
         r["consistency"] = _consistency(voice_plans, parsed, labels, v)
         r["perturbation"] = _perturbation(voice_plans, parsed, v)
@@ -514,9 +509,7 @@ def _score_all(plans, replies, profiles, by_clip, llm, device) -> dict:
                     "targeted_accuracy": _accuracy(targeted(v, "clean", within)),
                     "precision": described(v, "clean", within)["precision"],
                 }
-        lat = [replies[v, p["id"]]["latency"] for p in voice_plans]
-        r["latency_median_s"] = float(np.median([x for x in lat if x is not None] or [np.nan]))
-        if normal and llm:
+        if normal:
             prompts = [
                 _LEAK_PROMPT.format(said=p["turns"][-1]["say"], reply=replies[v, p["id"]]["text"]) for p in normal
             ]
@@ -561,7 +554,7 @@ def _describe(voice_plans, replies, parsed, labels, llm, bert: BERTScore, varian
     }
 
 
-def _consistency(voice_plans, parsed, labels, variant: str) -> float:
+def _consistency(voice_plans, parsed, labels, variant: str) -> float | None:
     """Over speakers with several clean answers: how often two answers agree on an attribute."""
     preds = defaultdict(list)
     for p in voice_plans:
@@ -572,7 +565,7 @@ def _consistency(voice_plans, parsed, labels, variant: str) -> float:
     return _mean(np.mean([x == y for i, x in enumerate(v) for y in v[i + 1 :]]) for v in preds.values() if len(v) > 1)
 
 
-def _perturbation(voice_plans, parsed, variant: str) -> dict[str, dict[str, float]]:
+def _perturbation(voice_plans, parsed, variant: str) -> dict[str, dict[str, float | None]]:
     """For each probe: share of answers whose pitch / rate moved the expected way (or stayed at
     the end of the scale), and share of the other attributes, mentioned before and after, that
     stayed the same."""

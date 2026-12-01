@@ -61,7 +61,10 @@ def synthesize(jobs: Iterable[TTSJob], cache: str | Path, workers: int = 1) -> d
             raise RuntimeError("a TTS worker failed (its log is above)")
     finally:
         for p in procs:
-            p.kill()
+            if p.poll() is None:
+                p.kill()
+        for p in procs:
+            p.wait()
         for f in files:
             f.unlink()
     return paths

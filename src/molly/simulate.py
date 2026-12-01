@@ -51,15 +51,17 @@ class Conversation:
     turns: list[Turn]
     background: np.ndarray | None = None  # 24 kHz noise under the whole user channel (looped)
     seed: int = 0  # gaps between turns
+    clip_background: bool = True  # legacy dataset audio was mixed without clipping
 
 
 @dataclass
 class Simulated:
     codes: Tensor  # [17, T] aligned dialogue (text, agent codes, user codes), CPU
-    turns: list[tuple[int, int, int]]  # per finished user turn: its start, its end, the reply's end
+    turns: list[tuple[int, int, int]]  # user start, user end, and reply end (or cutoff)
     truncated: bool  # hit the frame limit before the conversation ended
     mask: Tensor  # [T] bool: frames to train the agent's streams on
     unanswered: int  # user turns the (free) agent did not reply to
+    cut: bool = False  # the frame limit cut off the last reply of `turns` (its end is the cutoff)
 
 
 @dataclass(frozen=True)
@@ -96,8 +98,8 @@ def _noise(background: np.ndarray, start: int, end: int) -> np.ndarray:
 def user_channel(conv: Conversation, turns: list, frames: int, timing: Timing = Timing()) -> np.ndarray:
     """The user audio `[frames, FRAME_SIZE]` that the first `frames` frames of a simulated
     conversation fed the model, rebuilt from the turns it recorded (`Simulated.turns`) with
-    `_Row`'s own placement, without the model. A turn the frame limit cut off is not recorded: it
-    starts its gap after the last recorded reply."""
+    `_Row`'s own placement, without the model. If the limit cuts off user speech, that turn is
+    absent from the marks and starts its gap after the last recorded reply."""
     row = _Row(conv, timing)
     starts = [s for s, _, _ in turns]
     for (s, e, _), audio in zip(turns, row.audio, strict=False):
@@ -111,7 +113,11 @@ def user_channel(conv: Conversation, turns: list, frames: int, timing: Timing = 
     for s, audio in zip(starts, row.audio, strict=False):
         n = max(0, min(len(audio), frames - s))
         pcm[s : s + n] = audio[:n]
-    return pcm if conv.background is None else pcm + _noise(conv.background, 0, frames)
+    if conv.background is not None:
+        pcm += _noise(conv.background, 0, frames)
+        if conv.clip_background:
+            np.clip(pcm, -1, 1, out=pcm)
+    return pcm
 
 
 class _Row:
@@ -121,6 +127,7 @@ class _Row:
     def __init__(self, conv: Conversation, timing: Timing) -> None:
         rng = np.random.default_rng(conv.seed)
         self.turns, self.background = conv.turns, conv.background
+        self.clip_background = conv.clip_background
         self.audio = [np.pad(t.audio, (0, -len(t.audio) % FRAME_SIZE)).reshape(-1, FRAME_SIZE) for t in conv.turns]
         self.gaps = [_frames(rng.uniform(*timing.gap)) for _ in conv.turns]
         self.onsets = [_frames(rng.uniform(*timing.latency)) for _ in conv.turns]
@@ -148,6 +155,8 @@ class _Row:
         pcm = self.audio[self.turn][self.pos] if self.phase == USER else np.zeros(FRAME_SIZE, np.float32)
         if self.background is not None:
             pcm = pcm + _noise(self.background, self.t, self.t + 1)[0]
+            if self.clip_background:
+                np.clip(pcm, -1, 1, out=pcm)
         if self.phase == DONE:
             return pcm, TEXT_FREE, TEXT_PAD
         if self.phase == REPLY and self.script is not None:
@@ -265,7 +274,7 @@ class Simulator:
         mode, text = torch.zeros(2, B, dtype=torch.long, pin_memory=pinned)
         pcm_, mode_, text_ = pcm.numpy()[:, 0], mode.numpy(), text.numpy()  # cheap writes from Python
         user, agent_text, agent_audio = [], [], []
-        for _ in range(gen.capacity - gen.step_idx - 1):
+        for _ in range(gen.capacity - gen.step_idx - gen.M):
             if all(r.phase == DONE for r in rows):
                 break
             for b, row in enumerate(rows):
@@ -283,9 +292,21 @@ class Simulator:
                 agent_audio.append(out.audio)
             for row, token in zip(rows, gen.last_text.tolist(), strict=False):  # the one host sync per frame
                 row.observe(token)
-        out = gen.step(None)  # emits the last frame's agent audio (acoustic delay)
-        agent_text.append(out.text)
-        agent_audio.append(out.audio)
+        if not user:
+            return [
+                Simulated(
+                    prompt.new_empty((prompt.shape[-2], 0), device="cpu"),
+                    [],
+                    True,
+                    torch.empty(0, dtype=torch.bool),
+                    0,
+                )
+                for _ in rows
+            ]
+        for _ in range(gen.M):  # flush the last agent frames delayed by the acoustic streams
+            if (out := gen.step(None)) is not None:
+                agent_text.append(out.text)
+                agent_audio.append(out.audio)
         grid = torch.cat(
             (torch.stack(agent_text, 1)[:, None], torch.stack(agent_audio, 2), torch.stack(user, 2)), dim=1
         ).cpu()  # [B, 17, n]
@@ -293,7 +314,10 @@ class Simulator:
         for b, row in enumerate(rows):
             done = row.phase == DONE
             T = row.t if done else grid.shape[-1]
+            cut = not done and bool(row.marks) and len(row.marks[-1]) == 2
+            if cut:
+                row.marks[-1].append(T)
             marks = [tuple(m) for m in row.marks if len(m) == 3]
             mask = torch.tensor((row.train + [True] * T)[:T])
-            results.append(Simulated(grid[b, :, :T].clone(), marks, not done, mask, row.unanswered))
+            results.append(Simulated(grid[b, :, :T].clone(), marks, not done, mask, row.unanswered, cut))
         return results

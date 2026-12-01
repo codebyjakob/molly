@@ -6,8 +6,7 @@ reads: the user's codes, or their audio (`molly speaker audio`).
 
     speaker_emb/<name>.bin   float16 `[rows, E]`, one embedding per token row: that of dialogue
                              frame n, after the encoder heard frames 0..n (zero on the prompt rows)
-    speaker_emb/<name>.json  the encoder's spec, E, and the number of examples (written last: then
-                             the dataset is done)
+    speaker_emb/<name>.json  the encoder's spec, E, warmup and the number of examples (written last)
 
 `<name>` is the encoder's canonical spec as a file name (`SpeakerConfig.name`), so every setting of
 its options has a cache of its own.
@@ -37,10 +36,16 @@ def embed_dataset(ds: TokenDataset, cfg: SpeakerConfig, encoder: SpeakerEncoder,
     """Write the embeddings by `encoder` (built from `cfg`, on `device`) of every example of `ds`."""
     from tqdm import tqdm
 
+    if not len(ds):
+        return
     source, out = f"user_{encoder.reads}", ds.path / "speaker_emb"
     done = out / f"{cfg.name}.json"
-    if done.exists() and json.loads(done.read_text())["examples"] == len(ds):
-        return
+    if done.exists():
+        info = json.loads(done.read_text())
+        if info["examples"] == len(ds):
+            if "warmup" not in info:
+                done.write_text(json.dumps({**info, "warmup": encoder.warmup}))
+            return
     ds.frames(source)  # (raises if the dataset lacks it)
     out.mkdir(exist_ok=True)
     done.unlink(missing_ok=True)
@@ -55,7 +60,7 @@ def embed_dataset(ds: TokenDataset, cfg: SpeakerConfig, encoder: SpeakerEncoder,
             rows[offset + prompt : offset + length] = e[: length - prompt]
     rows.flush()
     del rows
-    done.write_text(json.dumps({"spec": cfg.spec, "dim": encoder.dim, "examples": len(ds)}))
+    done.write_text(json.dumps({"spec": cfg.spec, "dim": encoder.dim, "examples": len(ds), "warmup": encoder.warmup}))
 
 
 def write_embeddings(data: str | Path, spec: str, device: str = "cuda", batch_size: int = 8) -> None:

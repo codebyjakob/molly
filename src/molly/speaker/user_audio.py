@@ -49,7 +49,8 @@ def rebuild(plan: dict, meta: dict, frames: int, root, transcript: str, tts_cach
             if not (path := cache_path(job, tts_cache)).exists():
                 raise FileNotFoundError(f"{plan['id']}: its TTS output {path} is missing")
             tts[job] = path
-    return user_channel(conversation(plan, root, transcript, tts, tokenizer), meta["turns"], frames)
+    conv = conversation(plan, root, transcript, tts, tokenizer, channel_version=meta.get("channel_version", 0))
+    return user_channel(conv, meta["turns"], frames)
 
 
 def to_16k(pcm: np.ndarray) -> np.ndarray:
@@ -92,6 +93,8 @@ def write_user_audio(
     mimi.start_streaming(batch_size)
     for path in paths:
         ds, done = TokenDataset(path), path / "user_audio.json"
+        if not len(ds):
+            continue
         if done.exists() and len(json.loads(done.read_text())["agreement"]) == len(ds):
             continue
         done.unlink(missing_ok=True)

@@ -20,6 +20,7 @@ import json
 import os
 import re
 import tarfile
+import tempfile
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
@@ -318,9 +319,18 @@ def load_lm_int4_cached(
         return load_lm(cache, device=device)
     lm = load_lm(src, device=device, quant=quant, dep_q=dep_q)
     cache.parent.mkdir(parents=True, exist_ok=True)
-    tmp = cache.with_suffix(".tmp")
-    save_lm(lm, tmp)
-    tmp.rename(cache)
+    with tempfile.NamedTemporaryFile(dir=cache.parent, prefix=cache.stem + ".", suffix=".tmp", delete=False) as f:
+        tmp = Path(f.name)
+    try:
+        save_lm(lm, tmp)
+        # The temporary file and safetensors' own writes are private (0600): open the cache up as
+        # any new file, so a `$MOLLY_CACHE` shared by several users serves all of them.
+        umask = os.umask(0)
+        os.umask(umask)
+        tmp.chmod(0o666 & ~umask)
+        tmp.replace(cache)
+    finally:
+        tmp.unlink(missing_ok=True)
     return lm
 
 

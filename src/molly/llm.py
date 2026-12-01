@@ -146,8 +146,10 @@ class LLM:
     def map(self, prompts: Sequence[str], system: str | None = None, variants: Sequence[int] = ()) -> list[dict]:
         """`json` for every prompt, in parallel: each worker thread keeps to one key and takes the
         next prompt when it is free, so a throttled key ends up with fewer requests, not a queue."""
-        todo = iter(enumerate(zip(prompts, variants or [0] * len(prompts), strict=True)))
-        answers: list[dict] = [{}] * len(prompts)
+        requests = list(zip(prompts, variants or [0] * len(prompts), strict=True))
+        indices = {request: i for i, request in enumerate(dict.fromkeys(requests))}
+        todo = iter(indices.items())
+        answers: list[dict] = [{} for _ in indices]
 
         def work(client) -> None:
             while True:
@@ -155,25 +157,31 @@ class LLM:
                     item = next(todo, None)
                 if item is None:
                     return
-                i, (prompt, variant) = item
+                (prompt, variant), i = item
                 answers[i] = self._json(client, prompt, system, variant)
 
         with ThreadPoolExecutor(self.workers) as pool:
             for done in [pool.submit(work, self.clients[w % len(self.clients)]) for w in range(self.workers)]:
                 done.result()
-        return answers
+        return [answers[indices[request]] for request in requests]
 
     def _json(self, client, prompt: str, system: str | None, variant: int) -> dict:
         key = hashlib.sha1(json.dumps([self.model, system, prompt, self.temperature, variant]).encode()).hexdigest()
         if key in self._cache:
             return self._cache[key]
+        decoder = json.JSONDecoder()
         for _ in range(self.attempts):
-            text = self._complete(client, prompt, system)
+            text = self._complete(client, prompt, system) or ""
+            # Providers may wrap the object in prose or a code fence. Only the outermost object is
+            # the answer: when it is cut short, an object nested in it parses but is not one.
+            start = text.find("{")
+            if start < 0:
+                continue
             try:
-                value = json.loads(text[text.index("{") : text.rindex("}") + 1])  # Claude may fence it
+                value, _ = decoder.raw_decode(text, start)
                 break
-            except ValueError, TypeError:
-                pass
+            except json.JSONDecodeError:
+                continue
         else:
             with _spent_lock:
                 _spent["unanswered"] += 1
@@ -203,15 +211,18 @@ class LLM:
                 thinking={"type": "disabled"},
                 **extra,
             )
-            self._charge(reply.usage.input_tokens, reply.usage.output_tokens)
+            self._charge(reply.usage.input_tokens or 0, reply.usage.output_tokens or 0)
             return "".join(block.text for block in reply.content if block.type == "text")
         messages = ([{"role": "system", "content": system}] if system else []) + [{"role": "user", "content": prompt}]
         reply = self._create(
             client.chat.completions.create, messages=messages, response_format={"type": "json_object"}, **extra
         )
-        if reply.usage:  # total - prompt: the output with any thinking, however the endpoint splits it
-            self._charge(reply.usage.prompt_tokens, reply.usage.total_tokens - reply.usage.prompt_tokens)
-        return reply.choices[0].message.content if reply.choices else ""  # none: e.g. a filtered reply
+        if usage := reply.usage:
+            prompt_tokens, total = usage.prompt_tokens, usage.total_tokens
+            output = total - prompt_tokens if total is not None and prompt_tokens is not None else None
+            reported_output = getattr(usage, "completion_tokens", None) or 0
+            self._charge(prompt_tokens or 0, max(0, reported_output if output is None else output))
+        return (reply.choices[0].message.content or "") if reply.choices else ""
 
     def _refresh_token(self) -> None:
         """A fresh gcloud access token for the clients every 30 min (tokens last an hour)."""

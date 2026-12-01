@@ -75,9 +75,10 @@ def normalize_labels(meta: dict) -> dict[str, str]:
     labels = {}
     for field, value in meta.items():
         name = _FIELDS.get(field, field)
-        if name in ATTRIBUTES and value not in _MISSING:
+        if name in ATTRIBUTES and isinstance(value, str) and value not in _MISSING:
             value = _VALUES.get(value, value)
-            labels[name] = value.lower() if name == "native_language" else value
+            if ATTRIBUTES[name] is None or value in ATTRIBUTES[name]:
+                labels[name] = value.lower() if name == "native_language" else value
     return labels
 
 
@@ -131,7 +132,18 @@ def measure(records: list[dict], root: Path, cache: Path, device: str = "cuda", 
 
     done = {}
     if cache.exists():
-        done = {m["clip"]: m for m in map(json.loads, cache.read_text().splitlines())}
+        lines = cache.read_bytes().splitlines(keepends=True)
+        if lines and not lines[-1].endswith(b"\n"):
+            try:
+                json.loads(lines[-1])
+            except ValueError:
+                tail = lines.pop()
+                with cache.open("r+b") as out:
+                    out.truncate(cache.stat().st_size - len(tail))
+            else:
+                with cache.open("ab") as out:
+                    out.write(b"\n")
+        done = {m["clip"]: m for m in map(json.loads, lines)}
     todo = [r for r in records if r["clip"] not in done]
     if todo:
         asr = ASR(device=device)
@@ -148,6 +160,7 @@ def measure(records: list[dict], root: Path, cache: Path, device: str = "cuda", 
                     m["duration"] = len(wav) / CLIP_RATE
                     out.write(json.dumps(m) + "\n")
                     done[r["clip"]] = m
+                out.flush()
         del asr
     for r in records:
         r.update({k: v for k, v in done[r["clip"]].items() if k != "clip"})
@@ -176,8 +189,11 @@ def assign_splits(records: list[dict], seed: int = 0, test: dict | None = None, 
         else:  # (at most a fifth of the speakers, for small pilot builds)
             held = _stratified(strata, min(test.get(corpus, 0), round(0.2 * len(group))), rng)
         rest = {k: strata[k] for k in group if k not in held}
-        dev = _stratified(rest, max(1, round(dev_fraction * len(rest))), rng)
+        n_dev = min(max(0, len(rest) - 1), max(1, round(dev_fraction * len(rest)))) if dev_fraction > 0 else 0
+        dev = _stratified(rest, n_dev, rng)
         split |= {k: "test" if k in held else "dev" if k in dev else "train" for k in group}
+    if split and "train" not in split.values():  # a pilot containing only held-out TIMIT speakers
+        split[min(split)] = "train"
     for r in records:
         r["split"] = split[r["speaker"]]
 
@@ -187,21 +203,23 @@ def bin_measures(records: list[dict]) -> dict:
     something gender does not). Returns the thresholds."""
     train = [r for r in records if r["split"] == "train"]
 
-    def tertiles(values: list[float]) -> list[float]:
-        return np.percentile(values, [100 / 3, 200 / 3]).tolist()
+    def tertiles(values: list[float]) -> list[float] | None:
+        return np.percentile(values, [100 / 3, 200 / 3]).tolist() if values else None
 
     by_gender = defaultdict(list)
     for r in train:
         if r["f0"] is not None:
             by_gender[r["labels"].get("gender", "")].append(r["f0"])
     every = [f for fs in by_gender.values() for f in fs]
-    pitch = {g: tertiles(fs if len(fs) >= 30 else every) for g, fs in by_gender.items()}
+    fallback = tertiles(every)
+    pitch = {g: tertiles(fs) if len(fs) >= 30 else fallback for g, fs in by_gender.items()}
     rate = tertiles([r["rate"] for r in train if r["rate"] is not None])
     for r in records:
         g = r["labels"].get("gender", "")
-        if r["f0"] is not None:
-            r["labels"]["pitch"] = ATTRIBUTES["pitch"][int(np.searchsorted(pitch.get(g, tertiles(every)), r["f0"]))]
-        if r["rate"] is not None:
+        edges = pitch.get(g, fallback)
+        if r["f0"] is not None and edges is not None:
+            r["labels"]["pitch"] = ATTRIBUTES["pitch"][int(np.searchsorted(edges, r["f0"]))]
+        if r["rate"] is not None and rate is not None:
             r["labels"]["rate"] = ATTRIBUTES["rate"][int(np.searchsorted(rate, r["rate"]))]
     return {"pitch_hz": pitch, "rate_syllables_per_s": rate}
 
@@ -255,4 +273,7 @@ def build_profiles(
 
 
 def load_profiles(out: str | Path) -> list[dict]:
-    return [json.loads(line) for line in (Path(out) / "profiles.jsonl").read_text().splitlines()]
+    records = [json.loads(line) for line in (Path(out) / "profiles.jsonl").read_text().splitlines()]
+    for r in records:
+        r["labels"] = normalize_labels(r["labels"])
+    return records

@@ -33,6 +33,10 @@ def group_size(qweight: Tensor, scales: Tensor) -> int:
     return 2 * qweight.shape[-2] // scales.shape[-2]
 
 
+def supported_int4_group(group: int) -> bool:
+    return group >= 32 and (group & (group - 1)) == 0
+
+
 # ------------------------------------------------------------------------------ torch reference
 def dequantize_reference(qweight: Tensor, scales: Tensor, zeros: Tensor) -> Tensor:
     """Pure-torch dequantization (CPU fallback and test oracle) -> transposed weights `[S, K, N]`."""
@@ -148,11 +152,12 @@ def _use_triton(t: Tensor) -> bool:
 @torch.library.custom_op("molly::int4_dequantize", mutates_args=())
 def int4_dequantize(qweight: Tensor, scales: Tensor, zeros: Tensor) -> Tensor:
     """Transposed weights `W^T[S, K, N]` in the dtype of `scales`."""
-    if not _use_triton(qweight):
+    G = group_size(qweight, scales)
+    if not _use_triton(qweight) or not supported_int4_group(G):
         return dequantize_reference(qweight, scales, zeros)
     qweight, scales, zeros = qweight.contiguous(), scales.contiguous(), zeros.contiguous()
     S, half, N = qweight.shape
-    K, G = 2 * half, group_size(qweight, scales)
+    K = 2 * half
     w = torch.empty(S, K, N, device=qweight.device, dtype=scales.dtype)
     BN = 128
     _int4_dequant_kernel[(triton.cdiv(N, BN), K // G, S)](qweight, scales, zeros, w, N, K, G=G, BN=BN)
@@ -189,7 +194,7 @@ def int4_matmul(x: Tensor, qweight: Tensor, scales: Tensor, zeros: Tensor) -> Te
     fp16). An input shared by every step can be expanded to `[S, M, K]` (no copy)."""
     if x.shape[0] != qweight.shape[0]:
         raise ValueError(f"expected {qweight.shape[0]} input steps, got {x.shape[0]}")
-    if _use_triton(x) and x.shape[1] <= FUSED_MAX_M:
+    if _use_triton(x) and x.shape[1] <= FUSED_MAX_M and supported_int4_group(group_size(qweight, scales)):
         return _fused_matmul(x, qweight, scales, zeros)
     return torch.bmm(x, int4_dequantize(qweight, scales, zeros))
 

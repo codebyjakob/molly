@@ -53,9 +53,9 @@ def repair_example(text: np.ndarray, plan: dict, meta: dict) -> tuple[int, np.nd
             break
         start, end, reply_end = marks[j]
         if listening:
-            mask[start - gaps[j] : end] = False
+            mask[max(0, start - gaps[j]) : end] = False
         words = np.flatnonzero(text[end:reply_end] > TEXT_PAD)
-        if turn.get("reply") is None and not len(words):
+        if not len(words):
             unanswered += 1
             mask[end:reply_end] = False
         elif turn.get("reply") is not None and len(words) and words[0] > OLD_MAX_LATENCY:

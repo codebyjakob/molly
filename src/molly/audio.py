@@ -29,6 +29,8 @@ class StreamResampler:
     `n * out_rate / in_rate` samples. The output lags the input by a constant ~80 ms: one frame's
     worth of leading silence covers soxr's block-wise output (at most 585 samples behind at 16 kHz)."""
 
+    delay_frames = 1
+
     def __init__(self, batch_size: int, frame: int, in_rate: int = SAMPLE_RATE, out_rate: int = 16_000) -> None:
         import soxr
 
@@ -36,7 +38,7 @@ class StreamResampler:
             raise ValueError(f"a {frame}-sample frame is no whole number of samples at {out_rate} Hz")
         self.size = frame * out_rate // in_rate
         self.stream = soxr.ResampleStream(in_rate, out_rate, batch_size, dtype="float32")
-        self.pending = np.zeros((self.size, batch_size), np.float32)  # [samples, B], soxr's layout
+        self.pending = np.zeros((self.delay_frames * self.size, batch_size), np.float32)  # [samples, B]
 
     def __call__(self, frame: np.ndarray | Tensor) -> np.ndarray:
         """`frame[B, n]` -> `[B, n * out_rate / in_rate]` float32."""

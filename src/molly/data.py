@@ -146,13 +146,19 @@ class TokenDataset:
         self.examples = np.asarray(index["examples"], dtype=np.int64).reshape(-1, 3)
         self.meta = index.get("meta", [])
         self.masks = index.get("masks") or [[] for _ in self.examples]
-        self.tokens = np.memmap(path / "tokens.bin", dtype=np.int16, mode="r").reshape(-1, self.num_streams)
+        self.tokens = (
+            np.memmap(path / "tokens.bin", dtype=np.int16, mode="r").reshape(-1, self.num_streams)
+            if len(self.examples)
+            else np.empty((0, self.num_streams), dtype=np.int16)
+        )
         targets = path / "speaker.npz"
         self.targets = dict(np.load(targets)) if targets.exists() else None
+        if self.targets is not None and len(self.targets["start"]) != len(self.examples):
+            self.targets = None  # the dataset grew after its targets were computed
         audio = path / "user_audio.json"
         info = json.loads(audio.read_text()) if audio.exists() else None
         self._user_audio = self.audio_agreement = None
-        if info and len(info["agreement"]) == len(self.examples):  # (not a dataset that grew since)
+        if info and 0 < len(info["agreement"]) == len(self.examples):  # (not a dataset that grew since)
             self.audio_agreement = np.asarray(info["agreement"])  # per example: see `molly.speaker.user_audio`
             frames = np.memmap(path / "user_audio.bin", dtype=np.int16, mode="r")
             self._user_audio = frames.reshape(len(self.tokens), info["frame_samples"])
@@ -393,8 +399,10 @@ class TokenDatasetWriter:
         tmp.rename(self.path / "index.json")
 
     def close(self) -> None:
-        self.flush()
-        self._file.close()
+        try:
+            self.flush()
+        finally:
+            self._file.close()
 
     def __enter__(self) -> TokenDatasetWriter:
         return self

@@ -6,8 +6,9 @@
     tts        tts/*.flac                                (cloned-voice user utterances)
     tokens     tokens/{train,dev}/{voice,normal,replay}/ (PersonaPlex plays every plan)
 
-Every stage skips what exists, so re-running the command continues an interrupted build, or one
-ended early with `--stop-after clips` (only the clips cut from the corpora) or `--stop-after tts`
+Stages reuse existing work, and larger plan counts append conversations. Re-running the command
+continues an interrupted build or one ended early with `--stop-after clips` (only the clips cut
+from the corpora) or `--stop-after tts`
 (before rendering), e.g. to run the GPU stages on a bigger machine. Each example keeps the
 simulator's loss mask (`Simulated.mask`) and its turn marks. Train on the mixture, e.g. with QLoRA
 on an 8 GB GPU:
@@ -19,6 +20,9 @@ on an 8 GB GPU:
 from __future__ import annotations
 
 import json
+import tempfile
+from collections import Counter
+from contextlib import ExitStack
 from dataclasses import dataclass, fields
 from pathlib import Path
 
@@ -27,7 +31,7 @@ import torch
 from ..checkpoint import PERSONAPLEX_REPO, load_inference_lm, load_mimi, load_text_tokenizer
 from ..data import TokenDatasetWriter
 from ..tts import synthesize
-from .channel import tts_job
+from .channel import CHANNEL_VERSION, tts_job
 from .plan import KINDS, MixConfig, Planner
 from .profiles import build_profiles, load_profiles
 from .render import Renderer
@@ -65,14 +69,15 @@ class BuildConfig:
         return MixConfig(**{f.name: getattr(self, f.name) for f in fields(MixConfig)})
 
 
-def _jsonl(path: Path, make) -> list[dict]:
-    if path.exists():
-        return [json.loads(line) for line in path.read_text().splitlines()]
-    rows = make()
+def write_plans(path: Path, rows: list[dict]) -> None:
+    """Publish a complete plan file so an interrupted write leaves the previous plans intact."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w") as f:
-        f.writelines(json.dumps(r, ensure_ascii=False) + "\n" for r in rows)
-    return rows
+    with tempfile.TemporaryDirectory(dir=path.parent) as directory:
+        tmp = Path(directory) / path.name
+        with tmp.open("w", encoding="utf-8") as f:
+            # (ASCII: readers split lines with `str.splitlines`, which also breaks at U+2028 and the like)
+            f.writelines(json.dumps(r) + "\n" for r in rows)
+        tmp.replace(path)
 
 
 def text_bank(out: Path, llm: bool = True, model: str | None = None, base_url: str | None = None) -> TextBank:
@@ -100,7 +105,6 @@ def build(cfg: BuildConfig) -> None:
         raise ValueError(f"--stop-after must be 'clips' or 'tts', not {cfg.stop_after!r}")
     out = Path(cfg.out)
     out.mkdir(parents=True, exist_ok=True)
-    (out / "build.json").write_text(json.dumps(vars(cfg), indent=1))
     if (out / "profiles.jsonl").exists():
         profiles = load_profiles(out)
     else:
@@ -108,12 +112,31 @@ def build(cfg: BuildConfig) -> None:
         profiles = build_profiles(cfg.root, out, cfg.max_clips, cfg.max_speakers, cfg.seed, cfg.device, clips_only)
         torch.cuda.empty_cache()  # Whisper is gone; the TTS runs in its own process next
     if cfg.stop_after == "clips":
+        (out / "build.json").write_text(json.dumps(vars(cfg), indent=1))
         return
+    splits = {r["split"] for r in profiles}
+    if cfg.train and "train" not in splits:
+        raise ValueError("the build has no training speakers")
     bank = text_bank(out, cfg.llm, cfg.llm_model, cfg.llm_base_url)
     plans = {}
     for split, n in (("train", cfg.train), ("dev", cfg.dev)):
-        planner = Planner(profiles, bank, split, cfg.mix(), cfg.seed)
-        plans[split] = _jsonl(out / "plans" / f"{split}.jsonl", lambda p=planner, n=n: p.mix_plans(n))
+        path = out / "plans" / f"{split}.jsonl"
+        rows = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+        if n > len(rows) and split not in splits:
+            print(f"{split}: no eligible speakers, skipping new conversations")
+        elif n > len(rows):
+            planner = Planner(profiles, bank, split, cfg.mix(), cfg.seed + len(rows))
+            next_id = Counter()  # after the highest index of each kind: a file with gaps keeps its ids
+            for p in rows:
+                next_id[p["kind"]] = max(next_id[p["kind"]], int(p["id"].rsplit("/", 1)[1]) + 1)
+            for plan in planner.mix_plans(n - len(rows)):
+                kind = plan["kind"]
+                plan["id"] = f"{split}/{kind}/{next_id[kind]:06d}"
+                next_id[kind] += 1
+                rows.append(plan)
+            write_plans(path, rows)
+        plans[split] = rows
+    (out / "build.json").write_text(json.dumps(vars(cfg), indent=1))
     transcripts = {r["clip"]: r["transcript"] for r in profiles}
     tts = synthesize_plans([p for ps in plans.values() for p in ps], cfg.root, transcripts, out, cfg.tts_workers)
     if cfg.stop_after == "tts":
@@ -128,17 +151,24 @@ def build(cfg: BuildConfig) -> None:
     mimi, tokenizer = load_mimi(cfg.repo, device=cfg.device), load_text_tokenizer(cfg.repo)
     renderer = Renderer(lm, mimi, tokenizer, cfg.root, transcripts, tts, cfg.batch_size, cfg.max_seconds, repo=cfg.repo)
     for split, split_todo in todo.items():
-        writers = {k: TokenDatasetWriter(out / "tokens" / split / k, resume=True) for k in KINDS}
+        if not split_todo:
+            continue
         print(f"{split}: {len(plans[split]) - len(split_todo)} conversations rendered, {len(split_todo)} to go")
-        with tqdm(total=len(split_todo), desc=f"rendering {split}", unit="conv") as bar:
+        with ExitStack() as stack, tqdm(total=len(split_todo), desc=f"rendering {split}", unit="conv") as bar:
+            kinds = {p["kind"] for p in split_todo}
+            writers = {
+                k: stack.enter_context(TokenDatasetWriter(out / "tokens" / split / k, resume=True))
+                for k in KINDS
+                if k in kinds
+            }
             for batch in renderer(split_todo, cfg.seed):
                 for plan, prompt, sim in batch:  # (a truncated conversation is still a valid prefix)
-                    meta = {"id": plan["id"], "turns": sim.turns, "truncated": sim.truncated}
-                    meta["unanswered"] = sim.unanswered
+                    meta = {
+                        "id": plan["id"], "turns": sim.turns, "truncated": sim.truncated,
+                        "unanswered": sim.unanswered, "channel_version": CHANNEL_VERSION,
+                    }  # fmt: skip
                     mask = torch.cat((torch.zeros(prompt.shape[-1], dtype=torch.bool), sim.mask))
                     writers[plan["kind"]].add(torch.cat((prompt, sim.codes), dim=1), prompt.shape[-1], meta, mask)
                 for w in writers.values():
                     w.flush()
                 bar.update(len(batch))
-        for w in writers.values():
-            w.close()

@@ -3,31 +3,33 @@
     uv run python tests/test_speaker.py
 
 Token datasets with loss masks (`molly.data`), the simulator's per-conversation state machine
-(`molly.simulate._Row`), template answers and their parsing (`molly.speaker`) and the repair of old
+(`molly.simulate._Row`), LLM answer parsing (`molly.speaker`) and the repair of old
 builds (`molly.speaker.repair`).
 """
 
 import json
 import tempfile
+import threading
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import torch
 
 from molly.config import FRAME_RATE, FRAME_SIZE, TEXT_EPAD, TEXT_PAD
 from molly.data import TokenDataset, TokenDatasetWriter, TokenMixture, _batch, off_ranges
-from molly.generate import TEXT_FORCE, TEXT_FREE, TEXT_SPEAK
-from molly.simulate import DONE, REPLY, Conversation, Timing, Turn, _Row, user_channel
-from molly.speaker.evaluate import parse_templates
+from molly.evaluate import reply_segments, turn_taking
+from molly.generate import TEXT_FORCE, TEXT_FREE, TEXT_SPEAK, StepOutput
+from molly.llm import LLM
+from molly.simulate import DONE, REPLY, Conversation, Simulated, Simulator, Timing, Turn, _Row, user_channel
+from molly.speaker.evaluate import _parse_all, _score_all, condition_plans, play
 from molly.speaker.profiles import ATTRIBUTES
 from molly.speaker.repair import OLD_MAX_LATENCY, OLD_TAIL, _old_gaps, repair_example
-from molly.speaker.text import DESCRIBE, answer
+from molly.speaker.text import DESCRIBE, TextBank, answer
 
 K, P, T = 3, 4, 24  # streams, prompt frames and frames of the token datasets' examples
 WORD = 100  # any text token above PAD is a word
-OPEN = {"nationality": ["American", "British", "Indian"], "native_language": ["american english", "british english"]}
-OPTIONS = {a: list(v) for a, v in ATTRIBUTES.items() if v} | OPEN  # as `evaluate._options` makes it
 
 
 # -------------------------------------------------------------------------------- token datasets
@@ -226,29 +228,112 @@ def test_user_channel() -> None:
         raise AssertionError("turns of other lengths went unnoticed")
 
 
+def test_reply_at_capacity() -> None:
+    """A cutoff during the reply preserves the user marks and the words spoken before the cap."""
+
+    class Generator:
+        capacity, M = 9, 1
+
+        def reset(self):
+            self.step_idx = 0
+            self.last_text = torch.tensor([TEXT_PAD])
+
+        def prefill(self, _prompt):
+            pass
+
+        def step(self, codes, *_args, **_kwargs):
+            frame = self.step_idx - self.M
+            audio = codes if codes is not None else torch.zeros(1, 8, dtype=torch.long)
+            out = StepOutput(self.last_text, audio, frame) if frame >= 0 else None
+            self.last_text = torch.tensor([WORD if self.step_idx >= 6 else TEXT_PAD])
+            self.step_idx += 1
+            return out
+
+    sim = Simulator.__new__(Simulator)
+    sim.generator, sim.timing, sim.batch_size, sim.device = Generator(), QUICK, 1, torch.device("cpu")
+    sim.mimi = SimpleNamespace(reset_streaming=lambda: None, encode_frame=lambda _: torch.zeros(1, 8, dtype=torch.long))
+    prompt = torch.empty(17, 0, dtype=torch.long)
+    (result,) = sim.run(prompt, [Conversation([Turn(_speech(3))])])
+    assert result.truncated and result.cut and result.turns == [(3, 6, 8)]
+    assert reply_segments(result) == [(3, 8)]
+    assert turn_taking([result])["unanswered"] == 0
+
+    plan = {"id": "clean/00000", "turns": [{"ask": DESCRIBE}]}
+    tokenizer = SimpleNamespace(decode=lambda ids: " ".join("hello" for _ in ids))
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "replies.jsonl"
+        play(lambda *_: [[(plan, prompt, result)]], [plan], "base", tokenizer, path)
+        reply = json.loads(path.read_text())
+    assert reply["reply"] == "hello hello" and reply["latency"] == 0 and reply["truncated"]
+
+
+def test_turn_taking_cutoff() -> None:
+    """A reply the frame limit cut off before its first word is neither unanswered nor a runaway."""
+    text = torch.full((17, 30), TEXT_PAD)
+    text[0, 8:10] = WORD
+    sim = Simulated(text, [(0, 5, 20), (22, 26, 30)], True, torch.ones(30, dtype=torch.bool), 0, cut=True)
+    duplex = turn_taking([sim], Timing(max_reply=1.0))  # (a 12-frame cap: the first reply runs away)
+    assert duplex["unanswered"] == 0 and duplex["runaway"] == 1 and duplex["latency_median_s"] == 3 / FRAME_RATE
+    duplex = turn_taking([replace(sim, cut=False)], Timing(max_reply=1.0))
+    assert duplex["unanswered"] == 0.5 and duplex["runaway"] == 0.5
+
+
 # ---------------------------------------------------------------------------------- evaluation
-def test_parse_templates() -> None:
-    """Every template answer about an attribute with closed classes parses back to its value."""
-    for attribute in (a for a, classes in ATTRIBUTES.items() if classes):
-        for value in OPTIONS[attribute]:
-            for seed in range(8):  # (every template)
-                said = answer(attribute, {attribute: value}, np.random.default_rng(seed))
-                assert parse_templates(said, [attribute], OPTIONS) == {attribute: value}, (said, value)
+def test_probes_bring_clean_plans() -> None:
+    """Probes are scored against the clean answers they replay, so asking for a probe plays clean too."""
+    labels = {"gender": "female", "pitch": ATTRIBUTES["pitch"][0], "rate": ATTRIBUTES["rate"][0]}
+    profiles = [{"split": "test", "speaker": f"timit/s{i}", "clip": f"s{i}.wav", "labels": labels} for i in range(6)]
+    plans = condition_plans(profiles, TextBank.seeds(), ["pitch+2", "normal"], 4)
+    assert {p["condition"] for p in plans} == {"clean", "pitch+2", "normal"}
+    clean = {p["base"] for p in plans if p["condition"] == "clean"}
+    assert all(p["base"] in clean for p in plans if p["condition"] == "pitch+2")
+    assert {p["condition"] for p in condition_plans(profiles, TextBank.seeds(), ["normal"], 4)} == {"normal"}
 
 
-def test_parse_overlapping_phrases() -> None:
-    """A phrase within a longer one that was found does not count again; "female" is not "male"."""
-    rng, both = np.random.default_rng(0), ["nationality", "native_language"]
-    said = answer("native_language", {"native_language": "american english"}, rng)
-    assert parse_templates(said, both, OPTIONS) == {"nationality": None, "native_language": "american english"}
-    said = answer("nationality", {"nationality": "American"}, rng)
-    assert parse_templates(said, both, OPTIONS) == {"nationality": "American", "native_language": None}
-    assert parse_templates("Your voice sounds female.", ["gender"], OPTIONS) == {"gender": "female"}
-    # ("Black or African American", "British English": no nationality)
-    labels = {"gender": "female", "age": "36-45", "ethnicity": "black", "native_language": "british english"}
-    labels |= {"height": "5'4 - 5'7", "pitch": "high", "rate": "fast", "loudness": "quiet"}
-    described = answer(DESCRIBE, labels, rng)
-    assert parse_templates(described, [*labels, "nationality"], OPTIONS) == {**labels, "nationality": None}
+def test_llm_takes_the_outermost_object() -> None:
+    """A reply cut short holds complete inner objects: they are no answer, so the LLM is asked again."""
+    llm = LLM.__new__(LLM)
+    llm.model, llm.temperature, llm.attempts, llm.cache_path = "test", 0.0, 2, None
+    llm._cache, llm._lock = {}, threading.Lock()
+    replies = iter(['```json\n{"claims": [{"claim": "a", "label": "correct"}, {"cla', 'Sure: {"claims": []} {"x": 1}'])
+    llm._complete = lambda *_: next(replies)
+    assert llm._json(None, "prompt", None, 0) == {"claims": []}
+    replies = iter(['{"claims": [{"claim": "a"}', "no JSON {"])
+    assert llm._json(None, "other prompt", None, 0) == {}
+
+
+def test_every_nonempty_answer_uses_llm() -> None:
+    gold = {"gender": "female", "rate": "slow"}
+    rng = np.random.default_rng(0)
+    texts = [answer("gender", gold, rng), answer(DESCRIBE, gold, rng), "I can't tell if you're male or female.", " "]
+    asks = ["gender", DESCRIBE, "gender", "gender"]
+    plans = [{"id": str(i), "condition": "reverb", "turns": [{"ask": ask}]} for i, ask in enumerate(asks)]
+    replies = {("base", p["id"]): {"reply": text} for p, text in zip(plans, texts, strict=True)}
+    labels = {p["id"]: gold for p in plans}
+    options = {"gender": ["male", "female"], "rate": ["slow", "fast"]}
+
+    def judge(batch):
+        assert len(batch) == 3
+        assert all(text in prompt for text, prompt in zip(texts[:3], batch, strict=True))
+        return [{"gender": "male"}, {"rate": "fast"}, {"gender": None}]
+
+    parsed = _parse_all(plans, ["base"], replies, labels, options, {}, SimpleNamespace(map=judge))
+    assert parsed == {
+        ("base", "0"): {"gender": "male"},
+        ("base", "1"): {"rate": "fast"},
+        ("base", "2"): {"gender": None},
+        ("base", "3"): {},
+    }
+
+
+def test_no_llm_reports_playback_and_majority() -> None:
+    plan = {"id": "clean/00000", "condition": "clean", "clip": "clip", "lufs": -27, "turns": [{"ask": "gender"}]}
+    labels = {"gender": "female"}
+    profiles = [{"split": "train", "labels": labels}]
+    replies = {("base", plan["id"]): {"reply": "Your voice sounds female.", "latency": 0.2}}
+    report = _score_all([plan], replies, profiles, {"clip": {"labels": labels}}, None, "cpu")
+    assert report["base"] == {"replied": {"clean": 1.0}, "latency_median_s": 0.2}
+    assert report["majority"]["pooled"]["accuracy"] == 1.0
 
 
 # -------------------------------------------------------------------------------------- repair

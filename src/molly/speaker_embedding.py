@@ -133,6 +133,8 @@ class SpeakerEmbedding(nn.Module):
         super().__init__()
         self.cfg, self.lag = cfg, lag
         self.encoder: SpeakerEncoder = ENCODERS[cfg.encoder](**cfg.options).to(device)
+        if self.encoder.reads == "audio" and lag < StreamResampler.delay_frames:
+            raise ValueError("speaker embedding lag must cover the streaming resampler's delay")
         dim = self.encoder.dim
         kw = {"device": device, "dtype": torch.float32}  # small: float32 weights, autocast computes
         self.register_buffer("mean", torch.zeros(dim, **kw))
@@ -188,14 +190,20 @@ class SpeakerEmbedding(nn.Module):
         that frame's user `codes[B, 8]` and, for an encoder that reads audio, its 24 kHz `pcm[B, 1920]`
         (what Mimi encoded; None: silence)."""
         B = codes.shape[0]
+        heard = state.frames - self.lag  # the dialogue frame this step hears
+        state.frames += 1
         if self.encoder.reads == "codes":
             frame = codes
         else:
             pcm = np.zeros((B, FRAME_SIZE), np.float32) if pcm is None else pcm
-            frame = torch.from_numpy(state.resampler(pcm)).to(self.empty.device)
+            resampler = state.resampler
+            resampled = resampler(pcm)
+            # Use one frame of the LM's existing delay to resample. The encoder sees the same
+            # first audio frame and update times as it does on offline audio.
+            if state.frames <= resampler.delay_frames:
+                return self.empty.expand(B, 1, -1)
+            frame = torch.from_numpy(resampled).to(self.empty.device)
         state.unheard.append(self.encoder.step(frame, state.encoder))
-        heard = state.frames - self.lag  # the dialogue frame this step hears
-        state.frames += 1
         e = state.unheard.popleft() if heard >= 0 else None
         if heard < self.encoder.warmup:
             return self.empty.expand(B, 1, -1)

@@ -116,7 +116,9 @@ class MimiLatents(nn.Module):
         self.register_buffer("offsets", torch.arange(CODEBOOKS) * CARD, persistent=False)
 
     def forward(self, codes: Tensor) -> Tensor:
-        return F.embedding(codes.clamp(0, CARD - 1) + self.offsets, self.table).sum(-2)
+        valid = (codes >= 0) & (codes < CARD)
+        latents = F.embedding(codes.clamp(0, CARD - 1) + self.offsets, self.table)
+        return (latents * valid[..., None]).sum(-2)
 
 
 @register("mimi")
@@ -127,11 +129,14 @@ class MimiTransformer(SpeakerEncoder):
 
     def __init__(self, dim: int = 256, layers: int = 4, context: int = 3000, repo: str | None = PERSONAPLEX_REPO):
         super().__init__()
+        heads = dim // 64
+        if heads < 1 or dim % (2 * heads):
+            raise ValueError(f"MimiTransformer dim must be at least 64 and give an even head dimension (got {dim})")
         self.dim = dim
         self.latents = MimiLatents(repo)
         self.in_norm = RMSNorm(MIMI_DIM, 1e-5)
         self.in_proj = Linear(MIMI_DIM, dim)
-        cfg = TransformerConfig(dim, dim // 64, layers, dim * 11 // 4, norm_eps=1e-5, context=context)
+        cfg = TransformerConfig(dim, heads, layers, dim * 11 // 4, norm_eps=1e-5, context=context)
         self.transformer = Transformer(cfg)
 
     def _inputs(self, codes: Tensor) -> Tensor:
@@ -197,6 +202,8 @@ class WindowedEncoder(SpeakerEncoder):
 
     def __init__(self, dim: int, stride: int, window: int) -> None:
         super().__init__()
+        if min(stride, window) < 1:
+            raise ValueError("encoder stride and window must be positive")
         self.dim, self.stride, self.window, self.warmup = dim, stride, window, stride - 1
         self._model: list[nn.Module] = []  # (outside the module tree: never trained, saved or moved)
 

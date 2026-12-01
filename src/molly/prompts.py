@@ -81,11 +81,19 @@ def build_system_prompt(
 
 
 def normalize_loudness(wav: np.ndarray, sample_rate: int, target_lufs: float = -24.0) -> np.ndarray:
-    """ITU-R BS.1770 loudness normalisation of a mono waveform (PersonaPlex uses -24 LUFS)."""
+    """Scale a mono waveform to the given ITU-R BS.1770 loudness (PersonaPlex uses -24 LUFS). Peaks
+    may end up above 0 dBFS: they are left to the caller."""
     import pyloudnorm  # optional dependency: `pip install molly[audio]`
 
     meter = pyloudnorm.Meter(sample_rate)
-    return pyloudnorm.normalize.loudness(wav, meter.integrated_loudness(wav), target_lufs)
+    minimum = int(meter.block_size * sample_rate) + 1
+    measured = wav.astype(np.float64, copy=False)
+    if len(measured) < minimum:
+        measured = np.pad(measured, (0, minimum - len(measured)))
+    with np.errstate(divide="ignore", invalid="ignore"):
+        current = meter.integrated_loudness(measured)
+    gain = 10 ** ((target_lufs - current) / 20) if np.isfinite(current) else 1.0
+    return wav * gain
 
 
 @torch.no_grad()

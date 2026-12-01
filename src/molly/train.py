@@ -105,12 +105,13 @@ class OffloadedAdamW(torch.optim.AdamW):
         for group in groups:
             masters = []
             for p in group["params"]:
-                master = torch.empty(p.shape, dtype=torch.float32, pin_memory=True).copy_(p.detach())
-                master.grad = torch.zeros_like(master).pin_memory()
+                master = torch.empty(p.shape, dtype=torch.float32, device="cpu", pin_memory=p.is_cuda).copy_(p.detach())
+                master.grad = torch.zeros(p.shape, dtype=torch.float32, device="cpu", pin_memory=p.is_cuda)
                 self._pairs.append((p, master))
                 masters.append(master)
             cpu_groups.append({**group, "params": masters})
         super().__init__(cpu_groups, foreach=True, **kwargs)
+        self._cuda_devices = {p.device for p, _ in self._pairs if p.is_cuda}
 
     @torch.no_grad()
     def step(self, closure=None):
@@ -119,7 +120,8 @@ class OffloadedAdamW(torch.optim.AdamW):
                 master.grad.copy_(p.grad, non_blocking=True)
             else:
                 master.grad.zero_()
-        torch.cuda.current_stream().synchronize()
+        for device in self._cuda_devices:
+            torch.cuda.current_stream(device).synchronize()
         super().step()
         for p, master in self._pairs:
             p.copy_(master, non_blocking=True)

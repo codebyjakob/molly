@@ -39,7 +39,11 @@ def dotenv(path: str = ".env") -> dict[str, str]:
     """`KEY=value` lines of `.env` (API keys), read as `molly.cli.load_dotenv` reads them."""
     lines = Path(path).read_text().splitlines() if Path(path).is_file() else []
     pairs = (line.strip().partition("=") for line in lines)
-    return {k.removeprefix("export ").strip(): v.strip().strip("'\"") for k, sep, v in pairs if sep and k[:1] != "#"}
+    return {
+        key: value.strip().strip("'\"")
+        for raw, sep, value in pairs
+        if sep and (key := raw.removeprefix("export ").strip()) and not key.startswith("#")
+    }
 
 
 @app.function(
@@ -52,18 +56,27 @@ def dotenv(path: str = ".env") -> dict[str, str]:
     secrets=[modal.Secret.from_name("huggingface"), modal.Secret.from_dict(dotenv())],
 )
 def run_molly(cmd: str) -> None:
-    import os
     import sys
 
     from molly.cli import main
 
     args = shlex.split(cmd)
-    if "--root" in args:
-        root = Path(args[args.index("--root") + 1])
+    os.chdir("/work")
+    roots = []
+    for i, arg in enumerate(args):
+        if arg == "--":
+            break
+        if arg.startswith("--root="):
+            roots.append(arg.partition("=")[2])
+        elif arg == "--root" and i + 1 < len(args) and not args[i + 1].startswith("--"):
+            roots.append(args[i + 1])
+    if roots and roots[-1]:
+        root = Path(roots[-1])
         root.parent.mkdir(parents=True, exist_ok=True)
         if not root.exists():
+            if root.is_symlink():
+                root.unlink()
             root.symlink_to("/tears")
-    os.chdir("/work")
     sys.argv = ["molly", *args]
     try:
         main()

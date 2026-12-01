@@ -76,22 +76,26 @@ def build_targets(data: str | Path, root: str | Path, device: str = "cuda", max_
     clips = {r["clip"]: r for r in profiles}
     split = {r["speaker"]: r["split"] for r in profiles}
     plans = load_plans(out)
-    metas = {p.parent: json.loads(p.read_text())["meta"] for p in sorted((out / "tokens").glob("*/*/index.json"))}
+    indexes = sorted((out / "tokens").glob("*/*/index.json"))
+    metas = {p.parent: json.loads(p.read_text()).get("meta", []) for p in indexes}
     vocab = vocabulary(profiles)
     cache = out / "xvectors.npz"
     xvectors = dict(np.load(cache)) if cache.exists() else {}
     if todo := {plans[m["id"]]["speaker"] for ms in metas.values() for m in ms} - set(xvectors):
         xvectors |= speaker_xvectors(profiles, todo, root, device, max_clips)
         np.savez(cache, **xvectors)
-    mean = np.mean([v for s, v in xvectors.items() if split[s] == "train"], axis=0)
+    train = [v for s, v in xvectors.items() if split.get(s) == "train"]
+    mean = np.mean(train, axis=0) if train else 0.0
     heard = round(HEARD * FRAME_RATE)
     for path, meta in metas.items():
+        if not meta:
+            continue
         labels, xvector, start = [], [], []
         for m in meta:
             plan = plans[m["id"]]
             labels.append(label_ids(plan, clips, vocab))
             v = xvectors[plan["speaker"]] - mean
-            xvector.append(v / np.linalg.norm(v))
+            xvector.append(v / max(np.linalg.norm(v), 1e-8))
             user_start, user_end, _ = m["turns"][0] if m["turns"] else (0, 0, 0)
             start.append(user_start + min(user_end - user_start, heard))
         np.savez(
