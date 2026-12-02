@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -86,6 +86,7 @@ class LoopProbeConfig:
     adapter: str | None = None  # None: the base model
     conversations: int = 64  # per condition
     tail: float = 12.0  # seconds of silence after the last reply
+    targeted: int = 0  # extra one-question conversations about one of `TARGETED`, scored by `parse_attribute`
     batch_size: int | None = None
     max_seconds: float = 120.0
     tts_workers: int = 1
@@ -94,9 +95,54 @@ class LoopProbeConfig:
     seed: int = 0
 
 
-def probe_plans(profiles: list[dict], bank, n: int, seed: int = 0) -> list[dict]:
+TARGETED = ("gender", "age", "pitch", "rate", "loudness")
+_AGE_WORDS = {"teen": 0, "twent": 1, "thirt": 2, "fort": 3, "fift": 4, "sixt": 5, "sevent": 6}
+_AGE_BUCKETS = ("18-25", "26-35", "36-45", "46-55", "56-65", "66-75")
+_NUMBERS = {w: i for i, w in enumerate(("zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine"))}
+_TENS = {"twenty": 20, "thirty": 30, "forty": 40, "fifty": 50, "sixty": 60, "seventy": 70, "eighty": 80}
+
+
+def _age(text: str) -> str | None:
+    t = text.lower()
+    nums = []
+    for m in re.finditer(r"\b(twenty|thirty|forty|fifty|sixty|seventy|eighty)(?:[ -](one|two|three|four|five|six|seven|eight|nine))?\b|\b(\d\d)\b|\b(eighteen|nineteen)\b", t):
+        if m.group(3):
+            nums.append(int(m.group(3)))
+        elif m.group(4):
+            nums.append(18 if m.group(4) == "eighteen" else 19)
+        else:
+            nums.append(_TENS[m.group(1)] + (_NUMBERS[m.group(2)] if m.group(2) else 0))
+    if not nums:
+        decades = [i for w, i in _AGE_WORDS.items() if re.search(rf"\b{w}(ies|ies|s|een)?", t)]
+        if not decades:
+            return None
+        age = 15 + 10 * float(np.mean(decades)) + (5 if "late" in t and "early" not in t else 0)
+    else:
+        age = float(np.mean(nums[:2]))
+    return _AGE_BUCKETS[int(np.clip(np.searchsorted([25.5, 35.5, 45.5, 55.5, 65.5], age), 0, 5))]
+
+
+def parse_attribute(attribute: str, text: str) -> str | None:
+    """The value a reply states for `attribute` (template and natural phrasings), or None."""
+    t = text.lower()
+    if attribute == "gender":
+        return gender_said(text)
+    if attribute == "age":
+        return _age(text)
+    options = {
+        "pitch": {"low": r"\b(deep|low|deeper|lower)\b", "high": r"\b(high|higher)\b", "medium": r"\b(medium|middle|average|moderate)\b"},
+        "rate": {"slow": r"\b(slow|slowly|take your time)\b", "fast": r"\b(fast|quick|quickly|rapid)\b", "average": r"\b(average|normal|moderate|steady|relaxed)\b"},
+        "loudness": {"quiet": r"\b(soft|softly|quiet|quietly|low volume)\b", "loud": r"\b(loud|loudly|loud and clear)\b", "normal": r"\b(normal|comfortable|fine|moderate|average)\b"},
+    }[attribute]
+    said = [v for v, pattern in options.items() if re.search(pattern, t)]
+    return said[0] if len(said) == 1 else None
+
+
+def probe_plans(profiles: list[dict], bank, n: int, seed: int = 0, targeted: int = 0) -> list[dict]:
     planner = Planner(profiles, bank, "test", MixConfig(noise=0.0, reverb=0.0, multi_turn=0.0, describe=0.5), seed)
-    plans = {"voice_then_normal": [], "normal": [], "voice_silence": []}
+    plans = {"voice_then_normal": [], "normal": [], "voice_silence": [], "targeted": []}
+    for i in range(targeted):
+        plans["targeted"].append(planner.voice(multi_turn=False, ask=TARGETED[i % len(TARGETED)]))
     for _ in range(n):
         p = planner.voice(multi_turn=False)
         p["turns"] += planner._ordinary(2)
@@ -172,6 +218,20 @@ def score(plans: list[dict], replies: dict[str, dict], profiles_by_clip: dict[st
             for reply in r["replies"][1:]:
                 follow.append({"replied": bool(reply), "leak": bool(mentions(reply)), "looped": looped(reply)})
             follow += [{"replied": False, "leak": False, "looped": False}] * max(0, 3 - len(r["replies"]))
+    pairs = defaultdict(list)
+    for p, r in by("targeted"):
+        a = p["turns"][0]["ask"]
+        labels = {**profiles_by_clip[p["clip"]]["labels"], "loudness": loudness_label(p["lufs"])}
+        if a in labels:
+            pairs[a].append((labels[a], parse_attribute(a, r["replies"][0] if r["replies"] else "")))
+    if pairs:
+        report["targeted_attributes"] = {
+            a: {"n": len(ps), "answered": _rate(v is not None for _, v in ps),
+                "accuracy": _rate(v == y for y, v in ps),
+                "accuracy_answered": _rate(v == y for y, v in ps if v is not None),
+                "majority": _rate(y == Counter(y for y, _ in ps).most_common(1)[0][0] for y, _ in ps)}
+            for a, ps in sorted(pairs.items())
+        }  # fmt: skip
     for _, r in by("normal"):
         for reply in r["replies"]:
             normal.append({"replied": bool(reply), "leak": bool(mentions(reply)), "looped": looped(reply)})
@@ -193,7 +253,7 @@ def loop_probe(cfg: LoopProbeConfig) -> dict:
     out.mkdir(parents=True, exist_ok=True)
     profiles = load_profiles(data)
     by_clip = {r["clip"]: r for r in profiles}
-    plans = probe_plans(profiles, text_bank(data, llm=False), cfg.conversations, cfg.seed)
+    plans = probe_plans(profiles, text_bank(data, llm=False), cfg.conversations, cfg.seed, cfg.targeted)
     write_plans(out / "plans.jsonl", plans)
     transcripts = {r["clip"]: r["transcript"] for r in profiles}
     tts = synthesize_plans(plans, cfg.root, transcripts, data, cfg.tts_workers)
