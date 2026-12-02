@@ -154,6 +154,19 @@ def speaker_derive(args) -> None:
     print(derive(args.src, args.out, args.follow_ups, args.aware, args.seed, llm))
 
 
+def speaker_lm_probe(args) -> None:
+    from .speaker.lm_probe import lm_probe
+    from .speaker.probe import print_report, probe
+
+    report = lm_probe(args.data, tuple(int(x) for x in args.layers.split(",")), adapter=args.adapter, pca=args.pca)
+    if args.speaker:
+        report |= probe(args.data, args.speaker)
+    print_report(report)
+    if args.out:
+        Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.out).write_text(json.dumps(report, indent=1))
+
+
 def speaker_loops(args) -> None:
     from .speaker.loops import LoopProbeConfig, loop_probe
 
@@ -331,6 +344,14 @@ def main() -> None:
     q.add_argument("--llm-base-url")
     q.add_argument("--seed", type=int, default=0)
     q.set_defaults(fn=speaker_derive)
+    q = speaker.add_parser("lm-probe", help="linear probes of the LM's own hidden states (vs speaker encoders)")
+    q.add_argument("--data", required=True, help="`molly speaker build` directory")
+    q.add_argument("--layers", default="4,8,16,24,32")
+    q.add_argument("--adapter", help="a LoRA adapter without a speaker embedding")
+    q.add_argument("--pca", type=int, default=192, help="principal directions kept (0: all)")
+    q.add_argument("--speaker", action="append", help="also probe these frozen encoders (repeat)")
+    q.add_argument("--out", help="JSON report")
+    q.set_defaults(fn=speaker_lm_probe)
     from .speaker.loops import LoopProbeConfig
 
     q = speaker.add_parser("loops", help="does the model keep talking about the user's voice? (no LLM)")
