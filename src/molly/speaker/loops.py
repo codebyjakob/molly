@@ -142,7 +142,11 @@ def probe_plans(profiles: list[dict], bank, n: int, seed: int = 0, targeted: int
     planner = Planner(profiles, bank, "test", MixConfig(noise=0.0, reverb=0.0, multi_turn=0.0, describe=0.5), seed)
     plans = {"voice_then_normal": [], "normal": [], "voice_silence": [], "targeted": []}
     for i in range(targeted):
-        plans["targeted"].append(planner.voice(multi_turn=False, ask=TARGETED[i % len(TARGETED)]))
+        ask = TARGETED[i % len(TARGETED)]
+        record = planner.clip()
+        while ask not in {*record["labels"], "loudness"}:
+            record = planner.clip()
+        plans["targeted"].append(planner.voice(record, multi_turn=False, ask=ask))
     for _ in range(n):
         p = planner.voice(multi_turn=False)
         p["turns"] += planner._ordinary(2)
