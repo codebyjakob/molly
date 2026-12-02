@@ -143,6 +143,13 @@ def speaker_eval(args) -> None:
     print(f"full report: {Path(args.out) / 'speaker.json'}")
 
 
+def speaker_loops(args) -> None:
+    from .speaker.loops import LoopProbeConfig, loop_probe
+
+    report = loop_probe(_from_dataclass(LoopProbeConfig, args))
+    print(json.dumps({k: v for k, v in report.items() if k != "config"}, indent=1))
+
+
 def evaluate(args) -> None:
     from .evaluate import EvalConfig, evaluate
 
@@ -303,6 +310,11 @@ def main() -> None:
     q = speaker.add_parser("eval", help="speaker-awareness metrics on held-out speakers")
     _add_dataclass_args(q, SpeakerEvalConfig)
     q.set_defaults(fn=speaker_eval)
+    from .speaker.loops import LoopProbeConfig
+
+    q = speaker.add_parser("loops", help="does the model keep talking about the user's voice? (no LLM)")
+    _add_dataclass_args(q, LoopProbeConfig)
+    q.set_defaults(fn=speaker_loops)
 
     p = sub.add_parser("quantize", help="save an int4 copy of an LM checkpoint (fast to load)")
     p.add_argument("--source", default="nvidia/personaplex-7b-v1")
