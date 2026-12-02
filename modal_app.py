@@ -29,7 +29,8 @@ CLIPS = modal.Volume.from_name("molly-tears", create_if_missing=True)  # the TEA
 JUDGE = "Qwen/Qwen3-30B-A3B-Instruct-2507-FP8"
 judge_image = (
     modal.Image.debian_slim(python_version="3.12")
-    .uv_pip_install("vllm==0.11.0")
+    # vLLM 0.11 uses tokenizer attributes removed in Transformers 5.
+    .uv_pip_install("vllm==0.11.0", "transformers==4.57.3")
     .env({"HF_HOME": "/hf"})
     .add_local_python_source("modal_runtime")
 )

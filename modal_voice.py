@@ -24,6 +24,10 @@ MODELS = {
     "mimi": {"adapter": "/work/runs/speaker/adapter.safetensors"},
     "ecapa": {"adapter": "/work/runs/ecapa/adapter.safetensors"},
     "redimnet2": {"adapter": "/work/runs/redimnet2/adapter.safetensors"},
+    "lora": {"adapter": "/work/runs/lora/adapter.safetensors"},
+    "ecapa-v3": {"adapter": "/work/runs/speaker-v3/ecapa/adapter.safetensors"},
+    "redimnet2-v3": {"adapter": "/work/runs/speaker-v3/redimnet2/adapter.safetensors"},
+    "lora-v3": {"adapter": "/work/runs/speaker-v3/lora/adapter.safetensors"},
     "custom": {"lm": "/work/runs/full/model.safetensors"},
 }
 MOLLY_MODEL = os.environ.get("MOLLY_MODEL", "base")
