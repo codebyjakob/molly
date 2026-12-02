@@ -134,6 +134,76 @@ def answer(attribute: str, labels: dict[str, str], rng: np.random.Generator) -> 
     return _OPENERS[rng.integers(len(_OPENERS))] + " ".join(parts)
 
 
+# ----------------------------------------------------------------------------- natural answers
+# `answer` verbalizes labels with a few fixed sentences per attribute, and "describe" chains all of
+# them in one order: a closed template language the model learns as "an attribute sentence follows
+# an attribute sentence", i.e. a loop. `natural_answer` says the same facts as clauses that vary in
+# wording and order, a description names only a few attributes, and replies sometimes hedge.
+_AGE_NATURAL = {
+    "18-25": ("in your late teens or early twenties", "fairly young, maybe early twenties", "somewhere around twenty"),
+    "26-35": ("in your late twenties or early thirties", "around thirty", "somewhere around thirty"),
+    "36-45": ("in your late thirties or early forties", "around forty", "somewhere around forty"),
+    "46-55": ("in your late forties or early fifties", "around fifty", "somewhere around fifty"),
+    "56-65": ("in your late fifties or early sixties", "around sixty", "somewhere around sixty"),
+    "66-75": ("in your late sixties or early seventies", "around seventy", "somewhere around seventy"),
+}
+_CLAUSES = {  # the subject is the user: "you sound {}", "you're {}", ...
+    "gender": {"male": ("like a man", "male"), "female": ("like a woman", "female"),
+               "non-binary": ("hard to place by gender", "gender-neutral")},
+    "pitch": {"low": ("you have a low, deep voice", "your voice is on the deeper side"),
+              "medium": ("your voice sits in a middle range", "your pitch is fairly average"),
+              "high": ("your voice is on the higher side", "you have a fairly high voice")},
+    "rate": {"slow": ("you take your time when you talk", "you speak pretty slowly"),
+             "average": ("you talk at a pretty normal pace", "your pace is fairly relaxed"),
+             "fast": ("you talk pretty quickly", "you speak at a fast clip")},
+    "loudness": {"quiet": ("you're speaking quite softly", "you're a bit quiet right now"),
+                 "normal": ("you're speaking at a comfortable volume", "your volume is fine"),
+                 "loud": ("you're speaking pretty loudly", "you're coming through loud and clear")},
+}  # fmt: skip
+_HEARABLE = ("gender", "age", "dialect", "native_language", "nationality", "pitch", "rate", "loudness")
+_NATURAL_OPENERS = ("", "", "Hmm. ", "Okay, ", "Well, ", "Just going by your voice, ", "My honest guess? ", "Let's see. ")
+_HEDGES = ("", "", "", " But that's just a guess.", " I could be wrong, of course.", " Voices can be misleading, though.")
+
+
+def clause(attribute: str, value: str, rng: np.random.Generator) -> str:
+    """A lower-case clause stating one label about the user ("you sound like a woman")."""
+    pick = lambda xs: xs[int(rng.integers(len(xs)))]
+    if attribute == "gender":
+        return f"you sound {pick(_CLAUSES['gender'][value])}"
+    if attribute == "age":
+        return f"you sound {pick(_AGE_NATURAL[value])}" if value in _AGE_NATURAL else f"you sound {phrase('age', value)}"
+    if attribute in _CLAUSES:
+        return pick(_CLAUSES[attribute][value])
+    if attribute == "dialect":
+        return pick((f"you have {phrase('dialect', value)}", f"I hear {phrase('dialect', value)}"))
+    if attribute == "native_language":
+        return pick((f"your first language might be {phrase(attribute, value)}", f"you sound like a native {phrase(attribute, value)} speaker"))
+    if attribute == "nationality":
+        return pick((f"you might be {phrase(attribute, value)}", f"I'd guess you're {phrase(attribute, value)}"))
+    return f"I'd guess {phrase(attribute, value)} for your {attribute.replace('_', ' ')}"
+
+
+def _join(clauses: list[str]) -> str:
+    if len(clauses) == 1:
+        return clauses[0]
+    return ", ".join(clauses[:-1]) + (" and " if len(clauses) == 2 else ", and ") + clauses[-1]
+
+
+def natural_answer(attribute: str, labels: dict[str, str], rng: np.random.Generator, most: int = 3) -> str:
+    """One or two sentences stating `attribute` (or, for `DESCRIBE`, 2..`most` hearable attributes
+    in a random order), with a varied opener and an occasional hedge."""
+    if attribute == DESCRIBE:
+        pool = [a for a in _HEARABLE if a in labels] or [a for a in ATTRIBUTES if a in labels]
+        k = min(len(pool), int(rng.integers(2, most + 1)))
+        chosen = [pool[i] for i in rng.permutation(len(pool))[:k]]
+    else:
+        chosen = [attribute]
+    text = _join([clause(a, labels[a], rng) for a in chosen])
+    opener = _NATURAL_OPENERS[int(rng.integers(len(_NATURAL_OPENERS)))]
+    text = opener + (text if opener.endswith(", ") else text[0].upper() + text[1:]) + "."
+    return text + _HEDGES[int(rng.integers(len(_HEDGES)))]
+
+
 # ----------------------------------------------------------------------------------- questions
 QUESTIONS = {  # seed questions (always available, also without an LLM)
     "gender": ("Can you tell if I'm male or female from my voice?", "Do I sound like a man or a woman?"),
@@ -275,3 +345,27 @@ class TextBank:
 
     def conversations(self, split: str) -> list[list[str]]:
         return self._split(self.data["conversations"], split)
+
+
+# ---------------------------------------------------------------------------------- aware replies
+_AWARE_FACTS = {
+    "age": lambda v: f"the user sounds {_AGE_NATURAL.get(v, (v,))[0]}",
+    "loudness": lambda v: f"the user is speaking {'very softly, hard to hear' if v == 'quiet' else 'very loudly'}",
+    "rate": lambda v: f"the user is talking {'slowly' if v == 'slow' else 'fast, as if in a hurry'}",
+    "dialect": lambda v: f"the user has {phrase('dialect', v)}",
+    "nationality": lambda v: f"the user sounds {v}",
+    "native_language": lambda v: f"the user seems to be a native {v.title()} speaker, not a native English speaker",
+    "background": lambda v: "it is noisy where the user is",
+}
+_AWARE_PROMPT = (
+    "A voice assistant is talking with a user. The user says: \"{say}\"\n"
+    "From the sound of the user's voice, the assistant can tell that {fact}. Write the assistant's spoken reply: "
+    "one to three short sentences of casual spoken English that answer the user, where this impression shapes the "
+    "answer the way it would for an attentive person (the choice of suggestion, the level of detail, a brief "
+    "friendly aside), at most one short mention of it, and never a description of their voice. Spell out "
+    'numbers as words, no lists or symbols. Return JSON: {{"reply": "..."}}'
+)
+
+
+def aware_prompt(say: str, use: str, value: str) -> str:
+    return _AWARE_PROMPT.format(say=say, fact=_AWARE_FACTS[use](value))

@@ -143,6 +143,17 @@ def speaker_eval(args) -> None:
     print(f"full report: {Path(args.out) / 'speaker.json'}")
 
 
+def speaker_derive(args) -> None:
+    from .speaker.derive import derive
+
+    llm = None
+    if args.llm:
+        from .llm import LLM
+
+        llm = LLM(args.llm_model, cache=Path(args.out) / "llm.jsonl", base_url=args.llm_base_url)
+    print(derive(args.src, args.out, args.follow_ups, args.aware, args.seed, llm))
+
+
 def speaker_loops(args) -> None:
     from .speaker.loops import LoopProbeConfig, loop_probe
 
@@ -310,6 +321,16 @@ def main() -> None:
     q = speaker.add_parser("eval", help="speaker-awareness metrics on held-out speakers")
     _add_dataclass_args(q, SpeakerEvalConfig)
     q.set_defaults(fn=speaker_eval)
+    q = speaker.add_parser("derive", help="plans of a loop-fixing build derived from an existing build")
+    q.add_argument("--src", required=True, help="the `molly speaker build` directory to derive from")
+    q.add_argument("--out", required=True)
+    q.add_argument("--follow-ups", type=float, default=0.7, help="voice plans that go on with ordinary turns")
+    q.add_argument("--aware", type=float, default=0.5, help="aware plans per source voice plan")
+    q.add_argument("--no-llm", dest="llm", action="store_false", help="no aware replies (drops the aware plans)")
+    q.add_argument("--llm-model")
+    q.add_argument("--llm-base-url")
+    q.add_argument("--seed", type=int, default=0)
+    q.set_defaults(fn=speaker_derive)
     from .speaker.loops import LoopProbeConfig
 
     q = speaker.add_parser("loops", help="does the model keep talking about the user's voice? (no LLM)")

@@ -54,6 +54,10 @@ class BuildConfig:
     noise: float = 0.3
     reverb: float = 0.3
     replay_reuse: int = 2
+    follow_ups: float = 0.0  # see `MixConfig`
+    natural: bool = False
+    aware_share: float = 0.0
+    tts_from: str | None = None  # another build's TTS cache to share (linked as `<out>/tts`)
     llm: bool = True  # generate question paraphrases etc. (False: built-in seeds only)
     llm_model: str | None = None  # default: see `molly.llm.ENDPOINTS`
     llm_base_url: str | None = None  # default: the API key's endpoint
@@ -93,6 +97,17 @@ def text_bank(out: Path, llm: bool = True, model: str | None = None, base_url: s
     return TextBank.load(path)
 
 
+def write_aware_replies(plans: list[dict], llm) -> None:
+    """Fill the LLM-written replies of `aware` turns (`"write": True` without a reply), in place."""
+    from .text import aware_prompt
+
+    todo = [t for p in plans for t in p["turns"] if t.get("write") and not t.get("reply") and "use" in t]
+    replies = llm.map([aware_prompt(t["say"], t["use"], t["fact"]) for t in todo])
+    for t, r in zip(todo, replies, strict=True):
+        reply = r.get("reply") if isinstance(r, dict) else None
+        t["reply"] = reply.strip() if isinstance(reply, str) and reply.strip() else None
+
+
 def synthesize_plans(plans: list[dict], root: str, transcripts: dict[str, str], out: Path, workers: int = 1) -> dict:
     jobs = {tts_job(p, t["say"], root, transcripts[p["clip"]]) for p in plans for t in p["turns"] if t.get("say")}
     return synthesize(sorted(jobs, key=lambda j: (j.ref_audio, j.text)), out / "tts", workers)
@@ -105,6 +120,8 @@ def build(cfg: BuildConfig) -> None:
         raise ValueError(f"--stop-after must be 'clips' or 'tts', not {cfg.stop_after!r}")
     out = Path(cfg.out)
     out.mkdir(parents=True, exist_ok=True)
+    if cfg.tts_from and not (out / "tts").exists():
+        (out / "tts").symlink_to(Path(cfg.tts_from).resolve())
     if (out / "profiles.jsonl").exists():
         profiles = load_profiles(out)
     else:
@@ -134,6 +151,10 @@ def build(cfg: BuildConfig) -> None:
                 plan["id"] = f"{split}/{kind}/{next_id[kind]:06d}"
                 next_id[kind] += 1
                 rows.append(plan)
+            if any(t.get("write") and not t.get("reply") for p in rows for t in p["turns"]):
+                from ..llm import LLM
+
+                write_aware_replies(rows, LLM(cfg.llm_model, cache=out / "llm.jsonl", base_url=cfg.llm_base_url))
             write_plans(path, rows)
         plans[split] = rows
     (out / "build.json").write_text(json.dumps(vars(cfg), indent=1))
