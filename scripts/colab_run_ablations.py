@@ -117,6 +117,19 @@ def bootstrap() -> None:
 
     # Always generate sample_weights.npy and abstain_mask.npy from plans/train.jsonl
     run("python3 scripts/make_v4_sample_weights.py", cwd=ROOT)
+    # Extract zero-shot held-out expressiveness gold F0 IQR labels (~5s, once)
+    zs_gold = ROOT / "data/voice-v3/eval/zeroshot_gold.json"
+    if not zs_gold.exists() and (ROOT / "runs/voice-v3/eval/voice/speaker/plans.jsonl").exists():
+        try:
+            run(
+                "python3 scripts/score_zeroshot_v3.py --extract-gold --clips-root data/clips_root "
+                "--plans runs/voice-v3/eval/voice/speaker/plans.jsonl "
+                "--profiles data/voice-v4/profiles.jsonl --out data/voice-v3/eval/zeroshot_gold.json",
+                cwd=ROOT,
+            )
+            upload_tar(zs_gold, "v3_zeroshot_gold.json")
+        except Exception as e:
+            print(f"[warn] zeroshot gold extraction skipped: {e}", flush=True)
     print(f"=== Colab bootstrap complete in {(time.perf_counter() - t0)/60:.1f} min ===", flush=True)
 
 
