@@ -39,7 +39,8 @@ ASPECT_SLICES_8: dict[str, slice] = {
 @torch.no_grad()
 def _layer_speaker_attn(layer_mod, h: Tensor, spk_kv) -> Tensor:
     """Recompute exact SpeakerKV attention probabilities `[B, H, T, M + 1]` for one layer."""
-    k_spk, _v_spk, slot_idx, heard, null_bias, logit_scale, _gate = spk_kv
+    k_spk, _v_spk, slot_idx, heard, null_bias, logit_scale, _gate, *rest = spk_kv
+    k_null = rest[0] if rest else None
     attn = layer_mod.attn
     x = layer_mod.attn_norm(h)
     B, T, _ = x.shape
@@ -56,6 +57,9 @@ def _layer_speaker_attn(layer_mod, h: Tensor, spk_kv) -> Tensor:
     idx = slot_idx[:, None, None, :, :].expand(B, H_kv, G, T, M)
     scores = torch.gather(scores_all, -1, idx).reshape(B, H, T, M)
     null = null_bias.float().view(1, H, 1, 1).expand(B, H, T, 1)
+    if k_null is not None:
+        kn_null = k_null.float().view(1, H_kv, G, 1, Dh)
+        null = null + ((qn * kn_null).sum(-1, keepdim=True) * scale).reshape(B, H, T, 1)
     probs = F.softmax(torch.cat((scores, null), dim=-1), dim=-1)  # [B, H, T, M + 1]
     # Zero out unheard positions cleanly
     return probs * heard[:, None, :, None].float()
@@ -86,6 +90,12 @@ def attention_routing(
     report["null_bias_by_layer"] = {
         str(li): float(lm.voice.kv[str(li)].null_bias.detach().float().mean().item()) for li in kv_layers
     }
+    if any(lm.voice.kv[str(li)].k_null is not None for li in kv_layers):
+        report["k_null_norm_by_layer"] = {
+            str(li): float(lm.voice.kv[str(li)].k_null.detach().float().norm(dim=-1).mean().item())
+            for li in kv_layers
+            if lm.voice.kv[str(li)].k_null is not None
+        }
 
     for name, path in datasets.items():
         ds = TokenDataset(path)

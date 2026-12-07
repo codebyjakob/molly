@@ -36,28 +36,43 @@ def main() -> None:
                 plans[p["id"]] = p
 
     weights = np.ones(len(meta), dtype=np.float64)
+    abstain = np.zeros(len(meta), dtype=bool)
     n_unhearable = 0
     n_degraded = 0
+    n_abstain_mask = 0
     for i, m in enumerate(meta):
         p = plans.get(m.get("id"))
         if not p:
             continue
-        asks = {str(t.get("ask")) for t in p.get("turns", []) if t.get("ask")}
+        turns = p.get("turns", [])
+        asks = {str(t.get("ask")) for t in turns if t.get("ask")}
         noise = p.get("noise")
         snr = noise.get("snr") if isinstance(noise, dict) else noise
+        has_trim = any(t.get("trim") is not None for t in turns)
         if asks & UNHEARABLE_ASKS:
             weights[i] = args.unhearable_weight
+            abstain[i] = True
             n_unhearable += 1
         elif snr is not None and float(snr) <= 0.0:
             weights[i] = args.degraded_weight
+            abstain[i] = True
             n_degraded += 1
+        elif (snr is not None and float(snr) <= 3.5) or has_trim:
+            # Degraded abstention dialogues (SNR 0-3 dB or 0.8-1.2s trim): keep sample weight unchanged
+            # for controlled comparability, but mark in `abstain_mask.npy` so `_swap` does not penalize abstaining.
+            abstain[i] = True
+        if abstain[i]:
+            n_abstain_mask += 1
 
     out = voice_dir / "sample_weights.npy"
     np.save(out, weights)
+    abstain_out = voice_dir / "abstain_mask.npy"
+    np.save(abstain_out, abstain)
     share_u = weights[weights == args.unhearable_weight].sum() / weights.sum() if n_unhearable else 0.0
     print(
-        f"Wrote {out}: n={len(weights)}, unhearable={n_unhearable} ({args.unhearable_weight}x -> {share_u:.1%} share), "
-        f"degraded={n_degraded} ({args.degraded_weight}x)"
+        f"Wrote {out} and {abstain_out}: n={len(weights)}, unhearable={n_unhearable} "
+        f"({args.unhearable_weight}x -> {share_u:.1%} share), degraded_w={n_degraded} ({args.degraded_weight}x), "
+        f"abstain_mask={n_abstain_mask}"
     )
 
 

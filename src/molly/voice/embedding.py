@@ -112,6 +112,7 @@ class VoiceConfig(FrontEndConfig):
     kv_heads: int = 8  # GQA speaker KV heads (must divide temporal num_heads)
     kv_null_bias: float = 0.0  # initial per-head null logit
     kv_logit_scale: float = 0.0  # initial per-head log attention temperature (e.g. 1.386 -> 4x)
+    kv_null_key: bool = False  # query-conditioned zero-init null key k_null[H, Dh] for adaptive routing
     depth: bool = True  # pooled z also enters the depth decoder
 
     def __post_init__(self) -> None:
@@ -453,6 +454,7 @@ class GatedSpeakerKV(nn.Module):
         kv_heads: int,
         null_bias: float = 0.0,
         logit_scale: float = 0.0,
+        null_key: bool = False,
         device=None,
     ) -> None:
         super().__init__()
@@ -465,6 +467,10 @@ class GatedSpeakerKV(nn.Module):
         self.null_bias = nn.Parameter(torch.full((num_heads,), null_bias, **kw))
         self.logit_scale = nn.Parameter(torch.full((num_heads,), logit_scale, **kw))
         self.gate = nn.Parameter(torch.zeros(num_heads, **kw))
+        if null_key:
+            self.k_null: nn.Parameter | None = nn.Parameter(torch.zeros(num_heads, head_dim, **kw))
+        else:
+            self.register_parameter("k_null", None)
 
     def project(self, tokens: Tensor) -> tuple[Tensor, Tensor]:
         """`tokens[B, N, cond]` -> `k_spk, v_spk [B, H_kv, N, Dh]` (float32)."""
@@ -526,7 +532,7 @@ class VoiceContext:
         B = self.z_tokens.shape[0]
         tokens = self.z_tokens[:, 0] if self.streaming else self.z_tokens.flatten(1, 2)  # [B, M or U*M, dim]
         k_spk, v_spk = mod.project(tokens)
-        return (k_spk, v_spk, self.slot_idx, self.heard, mod.null_bias, mod.logit_scale, mod.gate)
+        return (k_spk, v_spk, self.slot_idx, self.heard, mod.null_bias, mod.logit_scale, mod.gate, mod.k_null)
 
     def record_kv(self, mass: Tensor, rel: Tensor) -> None:
         if self.track:
@@ -624,7 +630,14 @@ class VoiceEmbedding(nn.Module):
         self.kv = nn.ModuleDict(
             {
                 str(layer): GatedSpeakerKV(
-                    lm_heads, head_dim, cfg.dim, cfg.kv_heads, cfg.kv_null_bias, cfg.kv_logit_scale, device
+                    lm_heads,
+                    head_dim,
+                    cfg.dim,
+                    cfg.kv_heads,
+                    cfg.kv_null_bias,
+                    cfg.kv_logit_scale,
+                    cfg.kv_null_key,
+                    device,
                 )
                 for layer in cfg.kv_layer_ids
             }

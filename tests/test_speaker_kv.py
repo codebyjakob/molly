@@ -326,6 +326,103 @@ def test_legacy_film_checkpoint_loads() -> None:
     assert "gender" in vocab and len(tensors) > 10
 
 
+def test_adaptive_null_key_and_null_sparsity() -> None:
+    """Verify Adaptive SpeakerKV+ (`kv_null_key=true`):
+    - exact base equivalence at step 0 (`k_null=0`, `gate=0`) and when `z=0` / unheard
+    - exact parallel vs streaming parity with non-zero `k_null`
+    - exact parity between `interpret._layer_speaker_attn` and `_speaker_kv_attend` mass
+    - differentiable `ctx.gates` through `gradient_checkpointing` with null-sink sparsity loss -> grads into `k_null`
+    - save/load round-trip and backward compatibility with `kv_null_key=false` prealign encoders
+    """
+    from molly.voice.interpret import _layer_speaker_attn
+
+    cfg = tiny(dep_q=8)
+    plus_spec = KV_SPEC + ",kv_null_bias=2.0,kv_logit_scale=1.386,kv_null_key=true"
+    torch.manual_seed(11)
+    lm = DuplexLM(cfg, dtype=torch.float32).eval()
+    codes = _rand_codes(cfg, 2, 16)
+    prompt = torch.tensor([4, 4])
+    with torch.no_grad():
+        base = lm(codes)
+
+    attach_voice_(lm, VoiceConfig.parse(plus_spec), {"gender": ["male", "female"]})
+    assert all(m.k_null is not None and m.k_null.abs().sum().item() == 0.0 for m in lm.voice.kv.values())
+    F_dim = lm.voice.encoder.layout.size
+    feats = torch.randn(2, 2, F_dim)
+    frames = torch.tensor([[2, 7], [3, NEVER]])
+    vi = VoiceInput(feats, frames, torch.zeros(2, dtype=torch.long))
+    with torch.no_grad():
+        fresh = lm(codes, prompt=prompt, voice=vi)
+    assert torch.allclose(lm.text_logits(base), lm.text_logits(fresh), atol=1e-6)
+
+    # Randomize including k_null -> parallel vs streaming parity & interpret._layer_speaker_attn parity!
+    _randomize_kv(lm, seed=19)
+    for mod in lm.voice.kv.values():
+        mod.k_null.data.uniform_(-0.5, 0.5)
+    with torch.no_grad():
+        par = lm(codes, prompt=prompt, voice=vi)
+        # Check streaming step-by-step parity
+        z_all = lm.voice.encoder(feats)
+        cache = lm.init_cache(2, capacity=64)
+        from molly.lm import delay_codes
+
+        delayed = delay_codes(codes, lm.delays, lm.initial)
+        inputs = torch.cat((lm.initial.view(1, cfg.num_streams, 1).expand(2, cfg.num_streams, 1), delayed[:, :, :-1]), 2)
+        outs = [lm.temporal_step(inputs[:, :, :4].transpose(1, 2), cache, voice=None)]
+        for t in range(4, 16):
+            z_step = torch.zeros(2, *lm.voice.embed_shape)
+            for b in range(2):
+                u = int((frames[b] <= t - 4 - lm.voice.lag).sum().item()) - 1
+                if u >= 0:
+                    z_step[b] = z_all[b, u]
+            outs.append(lm.temporal_step(inputs[:, :, t : t + 1].transpose(1, 2), cache, voice=z_step))
+        streamed = torch.cat(outs, dim=1)
+        assert torch.allclose(par.text_hidden, streamed, atol=1e-5), (
+            f"k_null parity diff: {(par.text_hidden - streamed).abs().max().item()}"
+        )
+        # Check interpret._layer_speaker_attn matches ctx.gates mass on first kv layer
+        first_li = lm.voice.cfg.kv_layer_ids[0]
+        probs = _layer_speaker_attn(lm.transformer.layers[first_li], par.voice.entry, par.voice.kv(first_li))
+        interp_mass = probs[..., :-1].sum(-1).mean(1)
+        assert torch.allclose(interp_mass, par.voice.gates[0], atol=1e-5)
+
+    # Differentiable null-sink sparsity loss with gradient checkpointing -> non-zero grad into k_null!
+    lm.train()
+    lm.enable_gradient_checkpointing(True)
+    add_lora_(lm, LoRAConfig(rank=4, alpha=8.0))
+    lm.voice.requires_grad_(True)
+    mask = torch.ones(2, 16, dtype=torch.bool)
+    mask[:, :4] = False
+    out = lm(codes, mask, depth_steps=8, prompt=prompt, voice=vi)
+    null_loss = torch.stack(out.voice.gates, -1).mean()
+    loss = duplex_loss(lm, out).loss + 0.15 * null_loss
+    loss.backward()
+    assert all(m.k_null.grad is not None and m.k_null.grad.abs().sum() > 0 for m in lm.voice.kv.values())
+    # Verify k_null lands in "voice" param group (not voice_gate) with weight decay
+    groups = lm.param_groups(1e-4, {"voice": 0.01, "voice_encoder": 0.01, "voice_gate": 0.0}, voice=8e-4, voice_encoder=1e-4, voice_gate=4.8e-3)
+    k_null_ids = {id(m.k_null) for m in lm.voice.kv.values()}
+    voice_wd_ids = {id(p) for g in groups if g["name"] == "voice" for p in g["params"]}
+    assert k_null_ids <= voice_wd_ids
+
+    # Save and reload round-trip + loading a kv_null_key=false prealign encoder into kv_null_key=true
+    with tempfile.TemporaryDirectory() as tmp:
+        p = Path(tmp) / "adapter_plus.safetensors"
+        save_lora(lm, p)
+        lm2 = DuplexLM(cfg, dtype=torch.float32).eval()
+        load_lora(lm2, p)
+        assert lm2.voice is not None and lm2.voice.cfg.kv_null_key is True
+        for k, v in lm.voice.state_dict().items():
+            assert torch.equal(v, lm2.voice.state_dict()[k]), f"mismatch {k}"
+
+        enc_p = Path(tmp) / "prealign_enc.safetensors"
+        enc = VoiceEncoder(VoiceConfig.parse(KV_SPEC), {"gender": ["male", "female"]})
+        save_voice(enc, enc_p)
+        lm3 = DuplexLM(cfg, dtype=torch.float32).eval()
+        load_voice(lm3, enc_p, VoiceConfig.parse(plus_spec))
+        assert lm3.voice is not None and lm3.voice.cfg.kv_null_key is True
+        assert all(m.k_null is not None and m.k_null.abs().sum().item() == 0.0 for m in lm3.voice.kv.values())
+
+
 if __name__ == "__main__":
     test_init_and_zero_equivalence()
     test_causality_and_counterfactuals()
@@ -333,4 +430,5 @@ if __name__ == "__main__":
     test_compile_checkpoint_backward_and_save_load()
     test_multitoken_prealign()
     test_legacy_film_checkpoint_loads()
+    test_adaptive_null_key_and_null_sparsity()
     print("ok")

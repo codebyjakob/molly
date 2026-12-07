@@ -173,9 +173,8 @@ def main() -> None:
             fetch_and_unpack("v4_tokens_ready.tar", ROOT / "data/voice-v4/tokens/dev/normal/index.json")
         if need_prealign:
             fetch_and_unpack("prealign_encoders.tar", ROOT / "runs/voice-v4/prealign/encoder.safetensors")
-            sw_dst = ROOT / "data/voice-v4/tokens/train/voice/sample_weights.npy"
-            if not sw_dst.exists():
-                run(f"{_hf_bin()} buckets cp {BUCKET}/v4_voice_sample_weights.npy {sw_dst}", cwd=ROOT)
+            fetch_and_unpack("v4_plans.tar", ROOT / "data/voice-v4/plans/train.jsonl")
+            run(f"{sys.executable} scripts/make_v4_sample_weights.py", cwd=ROOT)
 
         clips_dir = ROOT / "data/clips_root"
         if need_clips and (not clips_dir.exists() or not any(clips_dir.iterdir())):

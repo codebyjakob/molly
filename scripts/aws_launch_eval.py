@@ -25,6 +25,8 @@ HOURLY_RATE_CONSERVATIVE = {
     ("g6e.xlarge", "spot"): 1.45,
     ("g6e.2xlarge", "ondemand"): 2.24,
     ("g6e.2xlarge", "spot"): 1.65,
+    ("g6.xlarge", "ondemand"): 0.81,
+    ("g6.xlarge", "spot"): 0.45,
     ("g6.2xlarge", "ondemand"): 0.98,
     ("g6.2xlarge", "spot"): 0.55,
     ("g5.xlarge", "ondemand"): 1.03,

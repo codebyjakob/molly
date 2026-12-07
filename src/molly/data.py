@@ -118,14 +118,20 @@ class Batch:
     reply: Tensor | None = None
     # [B, T] long: on those tokens, the dialogue frame where the user's question turn began (-1 elsewhere)
     reply_start: Tensor | None = None
+    # [B] bool: True for examples whose target reply is a speaker-invariant abstention (e.g. unhearable trait / degraded audio)
+    abstain: Tensor | None = None
 
     def to(self, device: str | torch.device) -> Batch:
         device = torch.device(device)
         move = lambda t: t.to(device, non_blocking=True)
         codes = self.codes.pin_memory() if device.type == "cuda" else self.codes
-        labels, reply, start = (None if t is None else move(t) for t in (self.labels, self.reply, self.reply_start))
+        labels, reply, start, abstain = (
+            None if t is None else move(t) for t in (self.labels, self.reply, self.reply_start, self.abstain)
+        )
         voice = None if self.voice is None else self.voice.to(device)
-        return Batch(move(codes), move(self.loss_mask), move(self.prompt), labels, voice, self.kinds, reply, start)
+        return Batch(
+            move(codes), move(self.loss_mask), move(self.prompt), labels, voice, self.kinds, reply, start, abstain
+        )
 
     def rows_of(self, kinds) -> Tensor:
         """`[B]` bool: the rows whose kind is one of `kinds`."""
@@ -184,6 +190,12 @@ class TokenDataset:
             w = np.load(weights).astype(np.float64)
             if len(w) == len(self.examples) and w.sum() > 0:
                 self.p = w / w.sum()
+        abstain_file = path / "abstain_mask.npy"  # (optional: speaker-invariant abstention examples, masked from _swap)
+        self.abstain: np.ndarray | None = None
+        if abstain_file.exists():
+            a = np.load(abstain_file).astype(bool)
+            if len(a) == len(self.examples):
+                self.abstain = a
 
     def __len__(self) -> int:
         return len(self.examples)
@@ -373,7 +385,12 @@ def _batch(crops: list[Crop], voice: str | None = None) -> Batch:
         labels = torch.from_numpy(np.stack([d.targets["labels"][i] for d, i, _ in crops]).astype(np.int64))
     reply, reply_start = reply_regions(crops, prompt.tolist(), codes.shape[-1])
     updates = None if voice is None else voice_input(crops, prompt.tolist(), voice)
-    return Batch(codes, mask, prompt, labels, updates, tuple(d.kind for d, _, _ in crops), reply, reply_start)
+    abstain = (
+        torch.tensor([bool(d.abstain[i]) if d.abstain is not None else False for d, i, _ in crops], dtype=torch.bool)
+        if any(d.abstain is not None for d, _, _ in crops)
+        else None
+    )
+    return Batch(codes, mask, prompt, labels, updates, tuple(d.kind for d, _, _ in crops), reply, reply_start, abstain)
 
 
 def open_tokens(spec: str | Path) -> TokenDataset | TokenMixture:

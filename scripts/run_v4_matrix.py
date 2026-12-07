@@ -52,6 +52,12 @@ KV_SSL_PHYS_SPEC = (
     "encoder=multitoken,tokens=8,inject=kv,kv_layers=6/8/10/12/14/16/18/20/22/24/26/28,"
     "kv_heads=8,kv_null_bias=3.0,kv_logit_scale=1.386,depth=false,branches=ssl+phys,branch_dropout=0.10"
 )
+# Round-2 Adaptive SpeakerKV+: query-conditioned zero-init null key `k_null[H, Dh]` + lower init null_bias (2.0)
+# so voice/personalize queries attend strongly while non-voice/abstention queries route cleanly to the null sink.
+KV_PLUS_SPEC = (
+    "encoder=multitoken,tokens=8,inject=kv,kv_layers=6/8/10/12/14/16/18/20/22/24/26/28,"
+    "kv_heads=8,kv_null_bias=2.0,kv_logit_scale=1.386,kv_null_key=true,depth=false,branch_dropout=0.10"
+)
 FILM_SPEC = "encoder=mlp,tokens=1,inject=film,film_layers=16/20/24/28/31,depth=false,branch_dropout=0.10"
 INPUT_SPEC = "encoder=multitoken,tokens=1,inject=input,depth=false,branch_dropout=0.10"
 
@@ -74,6 +80,8 @@ class ExpSpec:
     lr: float = 5e-5
     kl_weight: float = 0.50
     reply_weight: float = 3.0
+    null_sparsity_weight: float = 0.0
+    mask_abstain_swap: bool = False
 
 
 EXPERIMENTS: dict[str, ExpSpec] = {
@@ -97,6 +105,52 @@ EXPERIMENTS: dict[str, ExpSpec] = {
     "speaker_kv_no_swap": ExpSpec("speaker_kv_no_swap", KV_M8_SPEC, PREALIGN_M8, seed=0, swap_weight=0.0),
     "speaker_kv_late_only": ExpSpec("speaker_kv_late_only", KV_LATE_SPEC, PREALIGN_M8, seed=0),
     "speaker_kv_ssl_phys": ExpSpec("speaker_kv_ssl_phys", KV_SSL_PHYS_SPEC, None, seed=0, encoder_lr=4e-4),
+    # Round-2 Breakthrough: Adaptive SpeakerKV+ (query-conditioned null key + null-sink sparsity + abstention-masked swap)
+    "speaker_kv_plus_s0": ExpSpec(
+        "speaker_kv_plus_s0",
+        KV_PLUS_SPEC,
+        PREALIGN_M8,
+        seed=0,
+        swap_weight=0.50,
+        swap_margin=0.20,
+        codebook_dropout=0.60,
+        null_sparsity_weight=0.15,
+        mask_abstain_swap=True,
+    ),
+    "speaker_kv_plus_s1": ExpSpec(
+        "speaker_kv_plus_s1",
+        KV_PLUS_SPEC,
+        PREALIGN_M8,
+        seed=1,
+        swap_weight=0.50,
+        swap_margin=0.20,
+        codebook_dropout=0.60,
+        null_sparsity_weight=0.15,
+        mask_abstain_swap=True,
+    ),
+    "speaker_kv_plus_s2": ExpSpec(
+        "speaker_kv_plus_s2",
+        KV_PLUS_SPEC,
+        PREALIGN_M8,
+        seed=2,
+        swap_weight=0.50,
+        swap_margin=0.20,
+        codebook_dropout=0.60,
+        null_sparsity_weight=0.15,
+        mask_abstain_swap=True,
+    ),
+    # Diagnostic ablation isolating abstention-masked swap + dropout without query-conditioned null key
+    "speaker_kv_mask_swap": ExpSpec(
+        "speaker_kv_mask_swap",
+        KV_M8_SPEC,
+        PREALIGN_M8,
+        seed=0,
+        swap_weight=0.50,
+        swap_margin=0.20,
+        codebook_dropout=0.60,
+        null_sparsity_weight=0.0,
+        mask_abstain_swap=True,
+    ),
 }
 
 
@@ -157,6 +211,10 @@ def build_train_cmd(
         ]
         if exp.voice_init and Path(exp.voice_init).exists():
             cmd += ["--voice-init", exp.voice_init]
+        if exp.null_sparsity_weight > 0:
+            cmd += ["--null-sparsity-weight", str(exp.null_sparsity_weight)]
+        if exp.mask_abstain_swap:
+            cmd += ["--mask-abstain-swap"]
     return cmd
 
 

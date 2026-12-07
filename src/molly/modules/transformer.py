@@ -28,7 +28,7 @@ from .linear import Linear
 
 Rope = tuple[Tensor, Tensor] | None
 Hook = Callable[[int, Tensor], Tensor]  # (layer index, its input) -> its new input
-SpeakerKV = tuple[Tensor, Tensor, Tensor | None, Tensor, Tensor, Tensor, Tensor]
+SpeakerKV = tuple[Tensor, Tensor, Tensor | None, Tensor, Tensor, Tensor, Tensor, Tensor | None]
 KVProvider = Callable[[int], SpeakerKV | None]  # layer index -> speaker KV tensors (or None)
 
 
@@ -84,21 +84,29 @@ def _speaker_kv_attend(
 ) -> tuple[Tensor, Tensor | None, Tensor | None]:
     """Zero-initialized gated Prefix-KV attention over M speaker tokens using pre-RoPE queries `q_raw[B, H, T, Dh]`.
 
-    `spk_kv = (k_spk, v_spk, slot_idx, heard, null_bias, logit_scale, gate)`:
+    `spk_kv = (k_spk, v_spk, slot_idx, heard, null_bias, logit_scale, gate[, k_null])`:
     - Streaming (`slot_idx is None`): `k_spk, v_spk [B, H_kv, M, Dh]`, `heard [B, T]`.
     - Parallel training (`slot_idx [B, T, M]`): `k_spk, v_spk [B, H_kv, U*M, Dh]`, `heard [B, T]`.
+    - Optional query-conditioned null key `k_null [H, Dh]`: adds `scale * <q_norm, k_null>` to `null_bias`,
+      letting heads conditionally route non-voice / abstention queries to the null sink while staying
+      exactly equivalent to base at step 0 (`k_null = 0`, `gate = 0`).
     """
-    k_spk, v_spk, slot_idx, heard, null_bias, logit_scale, gate = spk_kv
+    k_spk, v_spk, slot_idx, heard, null_bias, logit_scale, gate, *rest = spk_kv
+    k_null = rest[0] if rest else None
     B, H, T, Dh = q_raw.shape
     H_kv = k_spk.shape[1]
     G = H // H_kv
     q_norm = F.rms_norm(q_raw.float(), (Dh,), eps=1e-5)
     k_norm = F.rms_norm(k_spk.float(), (Dh,), eps=1e-5)
     scale = logit_scale.float().clamp(max=math.log(16.0)).exp() * (Dh**-0.5)
+    scale_view = scale.view(1, H_kv, G, 1, 1)
     nb = null_bias.float().view(1, H_kv, G, 1, 1).expand(B, H_kv, G, T, 1)
+    if k_null is not None:
+        qn_g = q_norm.view(B, H_kv, G, T, Dh)
+        nb = nb + (qn_g * k_null.float().view(1, H_kv, G, 1, Dh)).sum(-1, keepdim=True) * scale_view
     if slot_idx is None:
         qg = q_norm.view(B, H_kv, G, T, Dh)
-        scores = torch.einsum("bhgtd,bhmd->bhgtm", qg, k_norm) * scale.view(1, H_kv, G, 1, 1)
+        scores = torch.einsum("bhgtd,bhmd->bhgtm", qg, k_norm) * scale_view
         w = torch.softmax(torch.cat((scores, nb), dim=-1), dim=-1)[..., :-1]
         w = w * heard[:, None, None, :, None].float()
         spk_out = torch.einsum("bhgtm,bhmd->bhgtd", w, v_spk.float()).reshape(B, H, T, Dh)
@@ -108,7 +116,7 @@ def _speaker_kv_attend(
         qg = q_norm.to(dtype).view(B, H_kv, G * T, Dh)
         all_scores = torch.matmul(qg, k_norm.to(dtype).transpose(-1, -2)).view(B, H_kv, G, T, UM)
         si = slot_idx[:, None, None, :, :].expand(B, H_kv, G, T, M)
-        scores = all_scores.gather(-1, si).float() * scale.view(1, H_kv, G, 1, 1)
+        scores = all_scores.gather(-1, si).float() * scale_view
         w = torch.softmax(torch.cat((scores, nb), dim=-1), dim=-1)[..., :-1]
         w = w * heard[:, None, None, :, None].float()
         w_full = torch.zeros(B, H_kv, G, T, UM, device=q_raw.device, dtype=dtype)
@@ -118,8 +126,9 @@ def _speaker_kv_attend(
     merged = out + delta.to(out.dtype)
     if not want_stats:
         return merged, None, None
-    # Mean speaker attention mass across heads [B, T], and relative head-output delta norm [B, T].
-    mass = w.detach().sum(-1).reshape(B, H, T).mean(1)
+    # Mean speaker attention mass across heads [B, T] (kept differentiable for optional null-sink
+    # sparsity regularization; callers detach when logging), and relative head-output delta norm [B, T].
+    mass = w.sum(-1).reshape(B, H, T).mean(1)
     d_norm = delta.detach().transpose(1, 2).flatten(2).norm(dim=-1)
     o_norm = out.detach().float().transpose(1, 2).flatten(2).norm(dim=-1).clamp(min=1e-6)
     return merged, mass, d_norm / o_norm
@@ -215,9 +224,10 @@ class TransformerLayer(nn.Module):
         null_bias: Tensor | None = None,
         logit_scale: Tensor | None = None,
         gate: Tensor | None = None,
+        k_null: Tensor | None = None,
         want_stats: bool = False,
     ) -> Tensor | tuple[Tensor, Tensor | None, Tensor | None]:
-        spk_kv = None if k_spk is None else (k_spk, v_spk, slot_idx, heard, null_bias, logit_scale, gate)
+        spk_kv = None if k_spk is None else (k_spk, v_spk, slot_idx, heard, null_bias, logit_scale, gate, k_null)
         attn_out = self.attn(self.attn_norm(x), rope, mask, spk_kv, want_stats)
         if want_stats and spk_kv is not None:
             a, mass, rel = attn_out

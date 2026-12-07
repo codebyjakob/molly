@@ -95,6 +95,8 @@ class TrainConfig:
     reply_weight: float = 1.0  # text-loss multiplier on the lexical tokens of replies to voice questions
     swap_weight: float = 0.0  # hinge: the own voice beats the batch's least similar one on those tokens ...
     swap_margin: float = 0.12  # ... by this many nats per word (the swapped CE capped at the zeroed one)
+    mask_abstain_swap: bool = False  # exclude speaker-invariant abstention rows (`Batch.abstain`) from `_swap`
+    null_sparsity_weight: float = 0.0  # penalize SpeakerKV speaker attention mass on `kl_kinds` (and abstention replies)
     kl_weight: float = 0.0  # forward KL(base || tuned) of text and agent semantic tokens on `kl_kinds` rows
     kl_kinds: str = "normal,replay,stereo"
     codebook_dropout: float = 0.0  # share of `dropout_kinds` rows that lose the user's acoustic codebooks
@@ -459,8 +461,29 @@ def train(cfg: TrainConfig) -> DuplexLM:
                         steps = ctx.heard & pred.text_valid & rows[:, None]
                         log(f"gate_{name}", _step_mean(ctx.gates, steps))
                         log(f"delta_{name}", _step_mean(ctx.deltas, steps))
+                    if cfg.null_sparsity_weight > 0 and ctx.gates:
+                        # Linearly ramp after `2 * voice_warmup` so `gate` opens cleanly before null-sink
+                        # regularization sculpts `k_null` to shut off non-voice / abstention turns.
+                        ramp_start = 2 * cfg.voice_warmup
+                        if cfg.lora_start > ramp_start:
+                            ramp = min(1.0, max(0.0, (step - ramp_start) / max(1, cfg.lora_start - ramp_start)))
+                        else:
+                            ramp = 1.0 if step >= cfg.voice_warmup else 0.0
+                        non_voice = batch.rows_of(kl_kinds)
+                        null_steps = ctx.heard & pred.text_valid & non_voice[:, None]
+                        if cfg.mask_abstain_swap and batch.abstain is not None and batch.reply is not None:
+                            null_steps = null_steps | (ctx.heard & batch.reply & batch.abstain[:, None])
+                        if ramp > 0.0 and bool(null_steps.any()):
+                            null_mass = _step_mean(ctx.gates, null_steps)
+                            total = total + (cfg.null_sparsity_weight * ramp) * null_mass
+                            log("null_mass", null_mass)
                     if cfg.swap_weight > 0:
-                        swap, margin = _swap(model, pred, batch.reply, cfg.swap_margin, swap_bank)
+                        swap_reply = (
+                            batch.reply & ~batch.abstain[:, None]
+                            if (cfg.mask_abstain_swap and batch.abstain is not None)
+                            else batch.reply
+                        )
+                        swap, margin = _swap(model, pred, swap_reply, cfg.swap_margin, swap_bank)
                         total = total + cfg.swap_weight * swap
                         log("swap_margin", margin)
                         if B == 1 and bool(ctx.real[0].any()):
@@ -494,6 +517,8 @@ def train(cfg: TrainConfig) -> DuplexLM:
                     extra += f" | proxy {m['proxy']:.3f} acc {m['proxy_accuracy']:.3f}"
                 if "swap_margin" in m:
                     extra += f" | swap {m['swap_margin']:.3f}"
+                if "null_mass" in m:
+                    extra += f" | nsp {m['null_mass']:.3f}"
             if "kl_text" in m:
                 extra += f" | kl {m['kl_text']:.4f}/{m['kl_semantic']:.4f}"
             print(
