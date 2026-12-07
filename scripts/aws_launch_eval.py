@@ -19,12 +19,18 @@ SUBNET_BY_AZ = {
 SG_ID = "YOUR_SECURITY_GROUP_ID"  # default VPC SG (outbound all, zero public inbound)
 BUCKET = "hf://buckets/YOUR_HF_USER/molly-voice-v4"
 LEDGER = Path("runs/voice-v4/aws_spend_ledger.jsonl")
-HARD_CAP_USD = 25.00
+HARD_CAP_USD = 40.00
 HOURLY_RATE_CONSERVATIVE = {
     ("g6e.xlarge", "ondemand"): 1.88,
-    ("g6e.xlarge", "spot"): 1.35,
+    ("g6e.xlarge", "spot"): 1.45,
+    ("g6e.2xlarge", "ondemand"): 2.24,
+    ("g6e.2xlarge", "spot"): 1.65,
+    ("g6.2xlarge", "ondemand"): 0.98,
+    ("g6.2xlarge", "spot"): 0.55,
     ("g5.xlarge", "ondemand"): 1.03,
     ("g5.xlarge", "spot"): 0.60,
+    ("g5.2xlarge", "ondemand"): 1.21,
+    ("g5.2xlarge", "spot"): 0.68,
 }
 
 
@@ -48,6 +54,12 @@ cleanup() {{
 trap cleanup EXIT
 
 echo "=== [$(date -u)] Bootstrapping AWS worker {worker_id} ==="
+# Add 24 GiB swapfile when host RAM < 28 GiB (needed for g5.xlarge 16 GiB RAM to mmap PersonaPlex-7B)
+RAM_KB=$(awk '/MemTotal/ {{print $2}}' /proc/meminfo)
+if [ "$RAM_KB" -lt 28000000 ] && [ ! -f /swapfile ]; then
+  fallocate -l 24G /swapfile && chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile
+  echo "Enabled 24G swapfile for safetensors mmap (RAM_KB=$RAM_KB)"
+fi
 umask 077
 printf '%s' "{tok_b64}" | base64 -d > /root/.hf_token
 chmod 600 /root/.hf_token

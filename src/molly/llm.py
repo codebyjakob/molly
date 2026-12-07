@@ -85,6 +85,13 @@ def _gcloud(*args: str) -> str:
     return subprocess.run(["gcloud", *args], capture_output=True, text=True, check=True).stdout.strip()
 
 
+def _gcloud_token() -> str:
+    try:
+        return _gcloud("auth", "application-default", "print-access-token")
+    except subprocess.CalledProcessError:
+        return _gcloud("auth", "print-access-token")
+
+
 def api_keys(var: str) -> list[str]:
     """The keys in `var` and its numbered variants (`var_1`, `var_2`, ...), in that order."""
     names = [k for k in os.environ if os.environ[k] and re.fullmatch(rf"{var}(_\d+)?", k)]
@@ -153,7 +160,7 @@ class LLM:
             from openai import OpenAI, RateLimitError
 
             base_url = base_url or default_url.format(project=keys[0] or _gcloud("config", "get-value", "project"))
-            token, self._token_time = _gcloud("auth", "application-default", "print-access-token"), time.time()
+            token, self._token_time = _gcloud_token(), time.time()
             self.clients = [OpenAI(base_url=base_url, api_key=token, max_retries=8)]
         else:
             from openai import OpenAI, RateLimitError
@@ -269,7 +276,7 @@ class LLM:
         """A fresh gcloud access token for the clients every 30 min (tokens last an hour)."""
         with self._lock:
             if time.time() - self._token_time > 1800:
-                token = _gcloud("auth", "application-default", "print-access-token")
+                token = _gcloud_token()
                 for client in self.clients:
                     client.api_key = token
                 self._token_time = time.time()

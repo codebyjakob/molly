@@ -63,6 +63,7 @@ def main() -> None:
     # 3. Unpack static & ready-to-train archives (skip if already on disk)
     fetch_and_unpack("prealign_encoders.tar", ROOT / "runs/voice-v4/prealign/encoder.safetensors")
     fetch_and_unpack("v4_plans.tar", ROOT / "data/voice-v4/plans/train.jsonl")
+    fetch_and_unpack("v4_eval_meta.tar", ROOT / "data/voice-v4/eval/plans.jsonl")
     fetch_and_unpack("v4_tokens_ready.tar", ROOT / "data/voice-v4/tokens/train/personalize/index.json")
     fetch_and_unpack("v4_tts.tar", ROOT / "data/voice-v4/tts")
     fetch_and_unpack("v3_eval.tar", ROOT / "runs/voice-v3/eval/voice/speaker/plans.jsonl")

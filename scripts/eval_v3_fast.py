@@ -75,22 +75,6 @@ def main() -> None:
     by_clip = {r["clip"]: r for r in profiles}
     transcripts = {r["clip"]: r["transcript"] for r in load_profiles(DATA_V3)}
 
-    # Resolve TTS paths: jobs in voice-v3 cache were hashed with root="/data/tears"!
-    tts = {}
-    missing = 0
-    for p in plans:
-        for t in p["turns"]:
-            if t.get("say"):
-                j_local = tts_job(p, t["say"], ROOT, transcripts[p["clip"]])
-                j_modal = tts_job(p, t["say"], "/data/tears", transcripts[p["clip"]])
-                path = cache_path(j_modal, TTS_CACHE_V3)
-                if not path.exists():
-                    missing += 1
-                tts[j_local] = path
-    if missing:
-        raise FileNotFoundError(f"{missing} TTS files missing from {TTS_CACHE_V3}")
-    print(f"Loaded {len(plans)} plans ({len(tts)} TTS clips ready)", flush=True)
-
     replies_path = out / "replies.jsonl"
     if args.reuse_base and BASE_REPLIES_V3.exists():
         wanted_ids = {p["id"] for p in plans}
@@ -110,6 +94,21 @@ def main() -> None:
     done = {(r["variant"], r["id"]) for r in _read(replies_path)}
     todo = [p for p in plans if (variant, p["id"]) not in done]
     if todo:
+        # Resolve TTS paths: jobs in voice-v3 cache were hashed with root="/data/tears"!
+        tts = {}
+        missing = 0
+        for p in todo:
+            for t in p["turns"]:
+                if t.get("say"):
+                    j_local = tts_job(p, t["say"], ROOT, transcripts[p["clip"]])
+                    j_modal = tts_job(p, t["say"], "/data/tears", transcripts[p["clip"]])
+                    path = cache_path(j_modal, TTS_CACHE_V3)
+                    if not path.exists():
+                        missing += 1
+                    tts[j_local] = path
+        if missing:
+            raise FileNotFoundError(f"{missing} TTS files missing from {TTS_CACHE_V3}")
+        print(f"Loaded {len(plans)} plans ({len(tts)} TTS clips ready, todo={len(todo)})", flush=True)
         t0 = time.perf_counter()
         lm = load_inference_lm(PERSONAPLEX_REPO, "cuda", args.quant, adapter=args.adapter)
         mimi = load_mimi(PERSONAPLEX_REPO, device="cuda")
@@ -133,7 +132,8 @@ def main() -> None:
         return
     replies = {(r["variant"], r["id"]): r for r in _read(replies_path)}
     llm = LLM(cache=out / "llm.jsonl")
-    report = _score_all(plans, replies, profiles, by_clip, llm, "cuda", out)
+    score_device = "cuda" if torch.cuda.is_available() else "cpu"
+    report = _score_all(plans, replies, profiles, by_clip, llm, score_device, out)
     (out / "speaker.json").write_text(json.dumps(report, indent=1, allow_nan=False))
     print(f"Scored and wrote {out / 'speaker.json'}", flush=True)
     for v in sorted({r["variant"] for r in _read(replies_path)}):
