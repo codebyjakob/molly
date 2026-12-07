@@ -18,9 +18,10 @@ forced (`TEXT_FORCE`), or `TEXT_SPEAK`: the model decides *when* to speak (it sa
 or a word token as usual) and the caller decides *what*: a sampled word token is replaced by the
 given one. That lets the model narrate a script at its own pace (`molly.simulate`).
 
-A model with a speaker embedding (`molly.speaker_embedding`) streams it eagerly, before each graph
-replay: every step gives it the user's frame (codes, and the PCM for an encoder that reads audio),
-and the graph reads the embedding it returns from a static buffer.
+A model with a voice embedding (`molly.voice.embedding`) streams it eagerly, before each graph
+replay: every step gives it the user's frame (codes and 24 kHz PCM), its front end and encoder run on
+the frames that make an update, and the graph reads the embedding z it returns from a static buffer.
+`voice_override` pins the z of chosen rows (speaker-swap interventions).
 """
 
 from __future__ import annotations
@@ -106,7 +107,6 @@ class DuplexGenerator:
         with torch.no_grad():
             self.cache = lm.init_cache(batch_size, self.capacity)
             self.depth_cache = lm.depth.init_cache(batch_size, G - 1)
-        self.speaker_state = None  # (`reset`)
         long = {"dtype": torch.long, "device": dev}
         self.window = torch.zeros(batch_size, K, self.W, **long)
         self.forced = torch.zeros(batch_size, K, self.W, dtype=torch.bool, device=dev)
@@ -129,7 +129,12 @@ class DuplexGenerator:
         self._text_mode = torch.zeros(batch_size, 1, **long)
         self._force_agent = torch.zeros(batch_size, 1, dtype=torch.bool, device=dev)
         self._out = torch.zeros(batch_size, G, **long)
-        self._speaker = None if lm.speaker is None else torch.zeros(batch_size, 1, lm.speaker.encoder.dim, device=dev)
+        self.voice_state = None  # (`reset`)
+        self._voice = None if lm.voice is None else torch.zeros(batch_size, *lm.voice.embed_shape, device=dev)
+        # [B, dim] z heard instead of the embedding's own (where `voice_override_rows`), e.g. another
+        # speaker's: the model then hears this voice whenever it would hear the user's
+        self.voice_override: Tensor | None = None
+        self.voice_override_rows: Tensor | None = None
 
         self.step_idx = 0
         self.prompt_frames = 0
@@ -146,8 +151,9 @@ class DuplexGenerator:
     def reset(self) -> None:
         """Start a new conversation (keeps the graph's allocations, so a captured graph stays valid)."""
         self.cache.reset()
-        if self.lm.speaker is not None:
-            self.speaker_state = self.lm.speaker.init_state(self.batch_size, self.capacity)
+        if self.lm.voice is not None:
+            self.voice_state = self.lm.voice.init_state(self.batch_size)
+            self._voice.zero_()
         K, M = self.cfg.num_streams, self.M
         self.window.copy_(self.lm.initial.view(1, K, 1).expand_as(self.window))
         self.forced.zero_()
@@ -216,13 +222,18 @@ class DuplexGenerator:
         (None while that frame is still part of the prompt). `text` / `agent_codes` optionally
         force the agent side of frame `n` (teacher forcing, scripted text); `text_mode[B]`
         (`TEXT_FREE` / `TEXT_FORCE` / `TEXT_SPEAK`, default: force every row) applies `text` per row.
-        `user_pcm[B, 1920]`, the 24 kHz audio of the user frame, feeds a speaker embedding that
-        reads audio (it needs it whenever `user_codes` is given)."""
+        `user_pcm[B, 1920]`, the 24 kHz audio of the user frame, feeds a voice embedding (it needs it
+        whenever `user_codes` is given)."""
         self._user.copy_(self._silence if user_codes is None else user_codes)
-        if self.speaker_state is not None:
-            if user_pcm is None and user_codes is not None and self.lm.speaker.encoder.reads == "audio":
-                raise ValueError("this model's speaker embedding reads audio: pass the user's PCM")
-            self._speaker.copy_(self.lm.speaker.step(self._user, user_pcm, self.speaker_state))
+        if self.voice_state is not None:
+            if user_pcm is None and user_codes is not None:
+                raise ValueError("this model's voice embedding reads audio: pass the user's PCM")
+            z = self.lm.voice.step(self._user, user_pcm, self.voice_state)
+            if self.voice_override is not None:
+                rows = self.voice_override_rows & (z.flatten(1) != 0).any(-1)  # (heard only when the user's would be)
+                mask = rows.view(-1, *(1,) * (z.dim() - 1))
+                z = torch.where(mask, self.voice_override.to(z.device), z)
+            self._voice.copy_(z)
         if text is not None:
             self._text.copy_(text.view(-1, 1))
         if text_mode is None:
@@ -274,13 +285,13 @@ class DuplexGenerator:
         """The generated streams `[B, G]` of the next row from the row before it, `in_row[B, K]`:
         sampled, except where `target_forced[B, G]` keeps the given `target`."""
         lm, s, G = self.lm, self.sampling, self.G
-        h = lm.temporal_step(in_row[:, None], self.cache, speaker=self._speaker)[:, 0]
+        h = lm.temporal_step(in_row[:, None], self.cache, voice=self._voice)[:, 0]
         tok = sample(lm.text_head(h), s.text_temperature, s.text_top_k)
         speak = (self._text_mode[:, 0] == TEXT_SPEAK) & (tok != TEXT_PAD) & (tok != TEXT_EPAD)
         tok = torch.where(speak, self._text[:, 0], tok)
         tok = torch.where(target_forced[:, 0], target[:, 0], tok)
         out = [tok]
-        proj = lm.depth.project(h, G - 1)  # all agent steps' input projections in one GEMM
+        proj = lm.depth_project(h, G - 1, self._voice)  # all agent steps' input projections in one GEMM
         for k in range(G - 1):
             logits = lm.depth.step(proj[k], tok, k, self.depth_cache)
             tok = torch.where(target_forced[:, k + 1], target[:, k + 1], sample(logits, s.temperature, s.top_k))

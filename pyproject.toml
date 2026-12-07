@@ -26,6 +26,7 @@ speaker = [
   "openai>=3.37.0",
   "praat-parselmouth>=0.4.7",
   "pyarrow>=26.0.0",
+  "silero-vad>=6.2",
   "torchmetrics>=1.9.0",
   "transformers>=5.20.0",
 ]

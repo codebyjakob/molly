@@ -15,6 +15,10 @@ application-default credentials and defaults to gcloud's project. Numbered keys 
 API key (`AWS_BEARER_TOKEN_BEDROCK`) calls Claude through the Messages API in `AWS_REGION` (default
 us-east-1), thinking off; other models think as little as they allow (`MODEL_FIELDS`).
 `MOLLY_LLM_BUDGET` (USD) stops a process from spending more on models with known prices (`PRICES`).
+`MOLLY_LLM_OFFLINE=<file>` calls no endpoint at all: answers come from the cache only, and every
+prompt the cache lacks is appended to `<file>` (JSON lines: `key`, `prompt`, `system`) and answered
+with `{}` for now. Whoever answers those prompts (e.g. a person or an agent with another model)
+appends `{"key": ..., "value": {...}}` lines to the cache (`add_answers`), and a rerun finds them.
 Every distinct request is answered once and kept in the cache, so the pipelines that generate text
 banks or judge thousands of answers can be rerun and resumed without paying twice.
 """
@@ -46,7 +50,9 @@ ENDPOINTS = {  # API-key variable -> (base URL, default model); the first variab
 MODEL_FIELDS = {  # extra chat-completions fields per model: the least thinking each accepts
     "gemini-3.8-flash": {"reasoning_effort": "low"},  # can't be turned off; low is its minimum
     "google/gemini-3.5-flash-lite": {"reasoning_effort": "minimal"},
+    "nvidia/nemotron-3.5-super-vl-120b-a12b": {"extra_body": {"chat_template_kwargs": {"enable_thinking": False}}},
     "deepseek-ai/deepseek-v4.1-flash-maas": {"extra_body": {"chat_template_kwargs": {"thinking": False}}},
+    "deepseek-ai/deepseek-v4.1-flash-1017-maas": {"extra_body": {"chat_template_kwargs": {"thinking": False}}},
 }
 # Paid, no free fallback: only through $MOLLY_LLM_ENDPOINT (a key left in `.env` must not start a bill).
 EXPLICIT = {"AWS_BEARER_TOKEN_BEDROCK", "GEMINI_API_KEY", "GOOGLE_CLOUD_PROJECT"}
@@ -57,6 +63,7 @@ PRICES = {  # USD per 1M input / output tokens (output includes thinking)
     "gemini-3.8-flash": (0.75, 3.75),  # introductory, through 2026-12-31 ($1.50 / $7.50 after)
     "google/gemini-3.5-flash-lite": (0.30, 2.50),
     "deepseek-ai/deepseek-v4.1-flash-maas": (0.30, 1.20),
+    "deepseek-ai/deepseek-v4.1-flash-1017-maas": (0.30, 1.20),  # (assumed as the above; not checked)
 }
 JSON_ONLY = "Answer with one JSON object and nothing else."
 
@@ -84,6 +91,20 @@ def api_keys(var: str) -> list[str]:
     return list(dict.fromkeys(os.environ[k] for k in sorted(names, key=lambda k: int(k[len(var) + 1 :] or 0))))
 
 
+def add_answers(cache: str | Path, answers: dict[str, dict]) -> int:
+    """Append answers (`key` -> JSON object, keys as `MOLLY_LLM_OFFLINE` wrote them) to an LLM cache,
+    skipping keys it already has. Returns how many were added."""
+    cache = Path(cache)
+    have = set()
+    if cache.exists():
+        have = {json.loads(line)["key"] for line in cache.read_text().splitlines() if line}
+    new = {k: v for k, v in answers.items() if k not in have and isinstance(v, dict) and v}
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    with cache.open("a") as f:
+        f.writelines(json.dumps({"key": k, "value": v}) + "\n" for k, v in new.items())
+    return len(new)
+
+
 class LLM:
     def __init__(
         self,
@@ -96,6 +117,25 @@ class LLM:
         attempts: int = 3,
         budget: float | None = None,  # USD this process may spend (default: $MOLLY_LLM_BUDGET, else no cap)
     ) -> None:
+        self.offline = Path(os.environ["MOLLY_LLM_OFFLINE"]) if os.environ.get("MOLLY_LLM_OFFLINE") else None
+        self.temperature, self.attempts = temperature, attempts
+        self.cache_path = Path(cache) if cache else None
+        self._cache: dict[str, dict] = {}
+        self._lock = threading.Lock()
+        if self.cache_path and self.cache_path.exists():
+            for line in self.cache_path.read_text().splitlines():
+                entry = json.loads(line)
+                self._cache[entry["key"]] = entry["value"]
+        self._turns = itertools.count()
+        self.budget = None
+        if self.offline is not None:
+            self.model = model or os.environ.get("MOLLY_LLM_MODEL", "gpt-6-luna")
+            self.request_fields, self.clients, self.workers = {}, [None], workers or 1
+            self.messages_api = self.google_cloud = False
+            self._pending: set[str] = set()
+            if self.offline.exists():
+                self._pending = {json.loads(line)["key"] for line in self.offline.read_text().splitlines() if line}
+            return
         implicit = (k for k in ENDPOINTS if k not in EXPLICIT and api_keys(k))
         env = os.environ.get("MOLLY_LLM_ENDPOINT") or next(implicit, "OPENAI_API_KEY")
         default_url, default_model = ENDPOINTS[env]
@@ -119,21 +159,12 @@ class LLM:
             from openai import OpenAI, RateLimitError
 
             base_url = base_url or os.environ.get("OPENAI_BASE_URL") or default_url
-            self.clients = [OpenAI(base_url=base_url, api_key=key, max_retries=8) for key in keys]
+            self.clients = [OpenAI(base_url=base_url, api_key=key, max_retries=4, timeout=45.0) for key in keys]
         self._rate_limited = RateLimitError
         self.google_cloud = env in GOOGLE_CLOUD
         env_budget = os.environ.get("MOLLY_LLM_BUDGET")
         self.budget = budget if budget is not None else float(env_budget) if env_budget else None
-        self._turns = itertools.count()
         self.workers = workers or 8 * len(self.clients)
-        self.temperature, self.attempts = temperature, attempts
-        self.cache_path = Path(cache) if cache else None
-        self._cache: dict[str, dict] = {}
-        self._lock = threading.Lock()
-        if self.cache_path and self.cache_path.exists():
-            for line in self.cache_path.read_text().splitlines():
-                entry = json.loads(line)
-                self._cache[entry["key"]] = entry["value"]
 
     def json(self, prompt: str, system: str | None = None, variant: int = 0) -> dict:
         """One JSON object answering `prompt` (`variant` asks the same prompt again, uncached). A prompt
@@ -169,6 +200,16 @@ class LLM:
         key = hashlib.sha1(json.dumps([self.model, system, prompt, self.temperature, variant]).encode()).hexdigest()
         if key in self._cache:
             return self._cache[key]
+        if getattr(self, "offline", None) is not None:
+            with self._lock:
+                if key not in self._pending:
+                    self._pending.add(key)
+                    self.offline.parent.mkdir(parents=True, exist_ok=True)
+                    with self.offline.open("a") as f:
+                        f.write(json.dumps({"key": key, "prompt": prompt, "system": system}) + "\n")
+            with _spent_lock:
+                _spent["unanswered"] += 1
+            return {}
         decoder = json.JSONDecoder()
         for _ in range(self.attempts):
             text = self._complete(client, prompt, system) or ""
@@ -247,7 +288,9 @@ class LLM:
         for wait in (*(min(60, 5 * 2**k) for k in range(18)), None):
             try:
                 return create(model=self.model, **kwargs)
-            except self._rate_limited:
-                if wait is None:
+            except Exception as e:
+                if wait is None or not (
+                    isinstance(e, self._rate_limited) or "timeout" in type(e).__name__.lower() or "connection" in type(e).__name__.lower()
+                ):
                     raise
                 time.sleep(wait * random.uniform(0.5, 1.5))

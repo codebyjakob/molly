@@ -354,8 +354,8 @@ def load_inference_lm(
         from .lora import load_lora
 
         load_lora(lm, adapter)
-        if lm.speaker is not None:  # (its streaming weights, before anything fits itself to free memory)
-            lm.speaker.encoder.prepare(lm.device)
+        if lm.voice is not None:  # (its front end's models, before anything fits itself to free memory)
+            lm.voice.prepare()
     return lm
 
 

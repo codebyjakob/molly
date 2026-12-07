@@ -70,13 +70,18 @@ def duplex_loss(
     out: LMOutput,
     weights: LossWeights = LossWeights(),
     chunk_frames: int = 512,
+    text_scale: Tensor | None = None,
 ) -> LossOutput:
+    """`text_scale[B, T]` optionally multiplies each text target's weight (e.g. 2 on the lexical
+    tokens of replies to voice questions); the text loss stays normalized by the weight sum."""
     cpspk = lm.cfg.codebooks_per_speaker
 
     # Text. Zero-weight targets (initial tokens, `ZERO_TOKEN`, masked frames) become class 0.
     tw = out.text_valid.float() * torch.where(
         (out.text_target == TEXT_PAD) | (out.text_target == TEXT_EPAD), weights.text_pad, 1.0
     )
+    if text_scale is not None:
+        tw = tw * text_scale
     text_target = torch.where(tw > 0, out.text_target, 0)
     text_ce = chunked_cross_entropy(lm.text_head, out.text_hidden, text_target, 1, chunk_frames)
     text_loss = (text_ce * tw).sum() / tw.sum().clamp(min=1e-6)
@@ -104,3 +109,47 @@ def duplex_loss(
         agent_acoustic=_masked_mean(ce, valid * (agent & (codebook != 0))),
         user=_masked_mean(ce, valid * ~agent),
     )
+
+
+# --------------------------------------------------------------------------------- distillation
+def _kl_rows(head: Callable[[Tensor], Tensor], base: Tensor, tuned: Tensor) -> Tensor:
+    """Per-row KL(base || tuned) of `head` logits, `[N]` (float32 math)."""
+    lb = head(base).float().log_softmax(-1)
+    lt = head(tuned).float().log_softmax(-1)
+    return (lb.exp() * (lb - lt)).sum(-1)
+
+
+def chunked_kl(head: Callable[[Tensor], Tensor], base: Tensor, tuned: Tensor, chunk: int = 2048) -> Tensor:
+    """Summed KL(base || tuned) over the rows of `base` / `tuned` `[N, D]`, chunk by chunk and recomputed in
+    backward (the vocabulary-sized logits of all rows never exist at once)."""
+    total = tuned.new_zeros((), dtype=torch.float32)
+    for b, t in zip(base.split(chunk), tuned.split(chunk), strict=True):
+        total = total + (checkpoint(_kl_rows, head, b, t, use_reentrant=False) if torch.is_grad_enabled()
+                         else _kl_rows(head, b, t)).sum()  # fmt: skip
+    return total
+
+
+@dataclass
+class DistillOutput:
+    loss: Tensor  # mean KL per text position + mean KL per agent semantic position
+    text: Tensor  # (detached, for logging)
+    semantic: Tensor
+
+
+def distill_loss(lm: DuplexLM, tuned: LMOutput, base: LMOutput) -> DistillOutput:
+    """Forward KL(base || tuned) of the agent's text and semantic-codebook distributions, averaged over
+    the trained positions. `tuned` and `base` are passes over the same rows and tokens (`base` without
+    adapters, under `no_grad`; it needs depth step 0 only). Anchors the fine-tuned model to the base
+    where the voice is irrelevant (replay, ordinary and anti-stereotype turns)."""
+    text = tuned.text_valid
+    text_kl = chunked_kl(lm.text_head, base.text_hidden[text], tuned.text_hidden[text]) / text.sum().clamp(min=1)
+    semantic = tuned.audio_valid[0]  # depth step 0, [B*T]
+    semantic_head = lambda h: lm.depth.heads(h[None])[0]
+    sem_kl = chunked_kl(semantic_head, base.audio_hidden[0][semantic], tuned.audio_hidden[0][semantic])
+    sem_kl = sem_kl / semantic.sum().clamp(min=1)
+    return DistillOutput(text_kl + sem_kl, text_kl.detach(), sem_kl.detach())
+
+
+def word_steps(out: LMOutput) -> Tensor:
+    """`[B, T]`: the trained steps whose text target is a word token (not PAD / EPAD)."""
+    return out.text_valid & (out.text_target != TEXT_PAD) & (out.text_target != TEXT_EPAD)

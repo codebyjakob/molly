@@ -32,7 +32,7 @@ from ..checkpoint import PERSONAPLEX_REPO, load_inference_lm, load_mimi, load_te
 from ..data import TokenDatasetWriter
 from ..tts import synthesize
 from .channel import CHANNEL_VERSION, tts_job
-from .plan import KINDS, MixConfig, Planner
+from .plan import KINDS, MixConfig, Planner, fill_tailored
 from .profiles import build_profiles, load_profiles
 from .render import Renderer
 from .text import TextBank
@@ -54,6 +54,18 @@ class BuildConfig:
     noise: float = 0.3
     reverb: float = 0.3
     replay_reuse: int = 2
+    paraling_share: float = 0.0  # the voice-aware kinds (`molly.speaker.plan`)
+    tailored_share: float = 0.0
+    stereo_share: float = 0.0
+    balanced: bool = False
+    bundle: float = 0.0
+    perturbed: float = 0.0
+    abstain: str = ""
+    degraded: float = 0.0
+    align: bool = False
+    varied: bool = False
+    invert: float = 0.5
+    exclude: str = ""
     llm: bool = True  # generate question paraphrases etc. (False: built-in seeds only)
     llm_model: str | None = None  # default: see `molly.llm.ENDPOINTS`
     llm_base_url: str | None = None  # default: the API key's endpoint
@@ -80,22 +92,35 @@ def write_plans(path: Path, rows: list[dict]) -> None:
         tmp.replace(path)
 
 
-def text_bank(out: Path, llm: bool = True, model: str | None = None, base_url: str | None = None) -> TextBank:
+def text_bank(
+    out: Path, llm: bool = True, model: str | None = None, base_url: str | None = None, extra: bool = False
+) -> TextBank:
+    """The build's text bank (made once). `extra`: also LLM-written tailored requests and
+    anti-stereotype questions (added to an existing bank that lacks them)."""
     path = out / "text.json"
-    if not path.exists():
-        if llm:
-            from ..llm import LLM
+    client = None
+    if llm:
+        from ..llm import LLM
 
-            bank = TextBank.generate(LLM(model, cache=out / "llm.jsonl", base_url=base_url))
-        else:
-            bank = TextBank.seeds()
+        client = LLM(model, cache=out / "llm.jsonl", base_url=base_url)
+    if not path.exists():
+        bank = TextBank.generate(client) if client else TextBank.seeds()
+        if extra and client:
+            bank = bank.generate_extra(client)
         bank.save(path)
+    elif extra and client and "tailored_requests" not in json.loads(path.read_text()):
+        TextBank.load(path).generate_extra(client).save(path)
     return TextBank.load(path)
 
 
 def synthesize_plans(plans: list[dict], root: str, transcripts: dict[str, str], out: Path, workers: int = 1) -> dict:
     jobs = {tts_job(p, t["say"], root, transcripts[p["clip"]]) for p in plans for t in p["turns"] if t.get("say")}
     return synthesize(sorted(jobs, key=lambda j: (j.ref_audio, j.text)), out / "tts", workers)
+
+
+def voice_turns(plan: dict) -> list[int]:
+    """The turns of `plan` whose replies answer a question about the voice (`molly.data.Batch.reply`)."""
+    return [i for i, t in enumerate(plan["turns"]) if t.get("reply") and (t.get("ask") or t.get("voice"))]
 
 
 def build(cfg: BuildConfig) -> None:
@@ -117,7 +142,8 @@ def build(cfg: BuildConfig) -> None:
     splits = {r["split"] for r in profiles}
     if cfg.train and "train" not in splits:
         raise ValueError("the build has no training speakers")
-    bank = text_bank(out, cfg.llm, cfg.llm_model, cfg.llm_base_url)
+    voice_aware = cfg.paraling_share or cfg.tailored_share or cfg.stereo_share
+    bank = text_bank(out, cfg.llm, cfg.llm_model, cfg.llm_base_url, extra=bool(voice_aware))
     plans = {}
     for split, n in (("train", cfg.train), ("dev", cfg.dev)):
         path = out / "plans" / f"{split}.jsonl"
@@ -134,6 +160,14 @@ def build(cfg: BuildConfig) -> None:
                 plan["id"] = f"{split}/{kind}/{next_id[kind]:06d}"
                 next_id[kind] += 1
                 rows.append(plan)
+            write_plans(path, rows)
+        if any(t.get("tailor") and not t.get("reply") for p in rows for t in p["turns"]):
+            client = None
+            if cfg.llm:
+                from ..llm import LLM
+
+                client = LLM(cfg.llm_model, cache=out / "llm.jsonl", base_url=cfg.llm_base_url)
+            print(f"{split}: wrote {fill_tailored(rows, client)} tailored replies")
             write_plans(path, rows)
         plans[split] = rows
     (out / "build.json").write_text(json.dumps(vars(cfg), indent=1))
@@ -166,6 +200,7 @@ def build(cfg: BuildConfig) -> None:
                     meta = {
                         "id": plan["id"], "turns": sim.turns, "truncated": sim.truncated,
                         "unanswered": sim.unanswered, "channel_version": CHANNEL_VERSION,
+                        "voice_turns": [t for t in voice_turns(plan) if t < len(sim.turns)],
                     }  # fmt: skip
                     mask = torch.cat((torch.zeros(prompt.shape[-1], dtype=torch.bool), sim.mask))
                     writers[plan["kind"]].add(torch.cat((prompt, sim.codes), dim=1), prompt.shape[-1], meta, mask)

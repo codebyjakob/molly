@@ -51,6 +51,7 @@ ATTRIBUTES: dict[str, tuple[str, ...] | None] = {
     "loudness": ("quiet", "normal", "loud"),
 }
 ORDINAL = {"age", "height", "weight", "education", "pitch", "rate", "loudness"}
+TEARS_CORPORA = ("ears", "timit", "voxceleb2")  # (`molly speaker import` adds others to a build)
 MEASURED = ("pitch", "rate", "loudness")  # from the audio rather than the corpus metadata
 
 _FIELDS = {"dialect_region": "dialect", "race": "ethnicity"}  # TEARS field -> attribute
@@ -124,7 +125,8 @@ def _voicing_of(path: Path) -> tuple[float | None, float]:
 
 def measure(records: list[dict], root: Path, cache: Path, device: str = "cuda", batch: int = 256) -> None:
     """Fill `transcript`, `f0`, `rate`, `duration` of every record (cached per clip in `cache`).
-    The speaking rate is the transcript's syllables over the voiced span."""
+    The speaking rate is the transcript's syllables over the voiced span. A record that already has
+    a `transcript` (from its corpus) keeps it; Whisper transcribes the others."""
     from tqdm import tqdm
 
     from ..asr import ASR
@@ -146,14 +148,17 @@ def measure(records: list[dict], root: Path, cache: Path, device: str = "cuda", 
         done = {m["clip"]: m for m in map(json.loads, lines)}
     todo = [r for r in records if r["clip"] not in done]
     if todo:
-        asr = ASR(device=device)
+        asr = ASR(device=device) if any(not r.get("transcript") for r in todo) else None
         with cache.open("a") as out, ProcessPoolExecutor() as pool:
             for i in tqdm(range(0, len(todo), batch), desc="measuring clips", unit="batch"):
                 chunk = todo[i : i + batch]
                 paths = [clip_path(root, r["clip"]) for r in chunk]
                 voicings = pool.map(_voicing_of, paths, chunksize=8)  # on the CPU, while Whisper runs
                 wavs = [load_audio(p, CLIP_RATE) for p in paths]
-                for r, wav, text, (f0, span) in zip(chunk, wavs, asr(wavs), voicings, strict=True):
+                missing = [k for k, r in enumerate(chunk) if not r.get("transcript")]
+                heard = dict(zip(missing, asr([wavs[k] for k in missing]), strict=True)) if missing else {}
+                texts = [heard.get(k) or chunk[k].get("transcript") or "" for k in range(len(chunk))]
+                for r, wav, text, (f0, span) in zip(chunk, wavs, texts, voicings, strict=True):
                     words = text.split()
                     rate = sum(map(syllables, words)) / span if span >= 1.0 and len(words) >= 3 else None
                     m = {"clip": r["clip"], "transcript": text, "f0": f0, "rate": rate}
@@ -196,6 +201,30 @@ def assign_splits(records: list[dict], seed: int = 0, test: dict | None = None, 
         split[min(split)] = "train"
     for r in records:
         r["split"] = split[r["speaker"]]
+
+
+def measure_edges(records: list[dict]) -> dict:
+    """The `pitch` / `rate` tertile edges `bin_measures` gives the TEARS clips of `records`, plus
+    `pitch_all` (over every gender), without labelling anything: imported corpora are binned by
+    them (`bin_with`) and never move them."""
+    import copy
+
+    tears = copy.deepcopy([r for r in records if r.get("corpus", "") in TEARS_CORPORA])
+    edges = bin_measures(tears)
+    f0 = [r["f0"] for r in tears if r["split"] == "train" and r.get("f0") is not None]
+    edges["pitch_all"] = np.percentile(f0, [100 / 3, 200 / 3]).tolist() if f0 else None
+    return edges
+
+
+def bin_with(records: list[dict], edges: dict) -> None:
+    """Label `pitch` / `rate` of `records` with the tertile `edges` of `measure_edges`."""
+    pitch, rate = edges["pitch_hz"], edges["rate_syllables_per_s"]
+    for r in records:
+        bounds = pitch.get(r["labels"].get("gender", "")) or edges.get("pitch_all")
+        if r.get("f0") is not None and bounds:
+            r["labels"]["pitch"] = ATTRIBUTES["pitch"][int(np.searchsorted(bounds, r["f0"]))]
+        if r.get("rate") is not None and rate:
+            r["labels"]["rate"] = ATTRIBUTES["rate"][int(np.searchsorted(rate, r["rate"]))]
 
 
 def bin_measures(records: list[dict]) -> dict:

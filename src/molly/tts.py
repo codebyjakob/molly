@@ -30,11 +30,15 @@ class TTSJob:
     ref_audio: str  # voice to clone (any format soundfile reads)
     ref_text: str | None = None  # its transcript: the TTS continues the clip (best similarity)
     seed: int = 0
+    best_of: int = 1  # generations (seeds seed, seed + 1, ...); the one closest in F0 and pace to the clip is kept
 
 
 def cache_path(job: TTSJob, cache: str | Path) -> Path:
-    """Where `synthesize` keeps the output of `job`."""
-    return Path(cache) / f"{hashlib.sha1(json.dumps(asdict(job)).encode()).hexdigest()[:20]}.flac"
+    """Where `synthesize` keeps the output of `job` (a single generation hashes as before `best_of`)."""
+    fields = asdict(job)
+    if fields["best_of"] == 1:
+        del fields["best_of"]
+    return Path(cache) / f"{hashlib.sha1(json.dumps(fields).encode()).hexdigest()[:20]}.flac"
 
 
 def synthesize(jobs: Iterable[TTSJob], cache: str | Path, workers: int = 1) -> dict[TTSJob, Path]:

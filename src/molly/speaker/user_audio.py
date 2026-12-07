@@ -31,8 +31,8 @@ from ..checkpoint import PERSONAPLEX_REPO, load_mimi, load_text_tokenizer
 from ..config import FRAME_SIZE, SAMPLE_RATE, personaplex_7b
 from ..data import TokenDataset
 from ..simulate import user_channel
-from ..speaker_encoders import FRAME, RATE
 from ..tts import cache_path
+from ..voice.vad import FRAME, RATE
 from .channel import conversation, tts_job
 from .plan import KINDS, load_plans
 from .profiles import load_profiles

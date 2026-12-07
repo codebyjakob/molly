@@ -42,8 +42,10 @@ class Renderer:
         sampling: SamplingConfig = SamplingConfig(),
         timing: Timing = Timing(),
         repo: str = PERSONAPLEX_REPO,
+        overrides: dict[str, Tensor] | None = None,  # plan id -> voice embedding z heard instead of the user's
     ) -> None:
         self.tokenizer, self.root = tokenizer, root
+        self.overrides = overrides or {}
         self.transcripts, self.tts = transcripts, tts
         # Every preset as codes, before the KV cache takes the GPU memory the inversion needs.
         presets = sorted(personaplex_voices(repo).glob("*.pt"))
@@ -76,4 +78,7 @@ class Renderer:
                     pending.append(pool.map(self._conversation, batches[i + 2][2]))
                 torch.manual_seed(seed + i)
                 prompt = self.prompt(voice, role)
-                yield [(p, prompt, s) for p, s in zip(batch, self.sim.run(prompt, conversations), strict=True)]
+                override = [self.overrides.get(p["id"]) for p in batch]
+                masked = [bool(p.get("mask_acoustic")) for p in batch]
+                played = self.sim.run(prompt, conversations, override, masked)
+                yield [(p, prompt, s) for p, s in zip(batch, played, strict=True)]

@@ -100,21 +100,20 @@ def test_crop_shifts_masks() -> None:
 
 
 def test_batch() -> None:
-    """A batch holds each crop's prompt length, and the frame its speaker targets are scored from: the
-    example's dialogue frame `start`, less the frames the crop skips, counted from the crop's start."""
+    """A batch holds each crop's prompt length, and the user's labels when every example has them."""
     with tempfile.TemporaryDirectory() as tmp:
         codes = _write(Path(tmp), [None] * 3)
-        targets = {"labels": np.arange(6).reshape(3, 2), "xvector": np.ones((3, 4)), "start": np.array([0, 5, 12])}
-        np.savez(Path(tmp) / "speaker.npz", **targets, attributes=json.dumps({"gender": ["male", "female"]}))
+        labels = np.arange(6).reshape(3, 2)
+        np.savez(Path(tmp) / "speaker.npz", labels=labels, attributes=json.dumps({"gender": ["male", "female"]}))
         _write(Path(tmp) / "plain", [None])
         ds, skip = TokenDataset(tmp), 6
         batch = _batch([(ds, i, ds.crop(i, P + 8, _At(skip))) for i in range(3)])
         assert batch.codes.shape == (3, K, P + 8) and batch.prompt.tolist() == [P] * 3
         assert torch.equal(batch.codes[2, :, P:], codes[2][:, P + skip : P + skip + 8])
-        assert batch.targets["start"].tolist() == [P, P, P + 12 - skip]
-        assert torch.equal(batch.targets["labels"], torch.from_numpy(targets["labels"]))
+        assert torch.equal(batch.labels, torch.from_numpy(labels))
+        assert ds.speaker_attributes == {"gender": ["male", "female"]}
         mixed = TokenMixture(f"{tmp}:1,{tmp}/plain:1").sample(4, P + 8, np.random.default_rng(0))
-        assert mixed.codes.shape == (4, K, P + 8) and mixed.targets is None  # (not every example has targets)
+        assert mixed.codes.shape == (4, K, P + 8) and mixed.labels is None  # (not every example has labels)
 
 
 # ---------------------------------------------------------------------------------- simulation
@@ -333,7 +332,34 @@ def test_no_llm_reports_playback_and_majority() -> None:
     replies = {("base", plan["id"]): {"reply": "Your voice sounds female.", "latency": 0.2}}
     report = _score_all([plan], replies, profiles, {"clip": {"labels": labels}}, None, "cpu")
     assert report["base"] == {"replied": {"clean": 1.0}, "latency_median_s": 0.2}
-    assert report["majority"]["pooled"]["accuracy"] == 1.0
+    assert report["majority"]["selective"]["all"]["score"] == 1.0
+
+
+def test_selective_scores_refusals_failures_and_prior() -> None:
+    """Declining scores 0, a wrong answer or a failure -1; lift and beyond_prior subtract the majority
+    label's hits on the questions answered; replies without a parsed value are judged by the LLM."""
+    from molly.speaker.evaluate import _outcomes, selective
+
+    def row(i, outcome, majority_right, attribute="gender"):
+        return {"variant": "base", "id": str(i), "speaker": str(i), "attribute": attribute, "true": "female",
+                "said": None, "outcome": outcome, "majority_right": majority_right}  # fmt: skip
+
+    rows = [row(0, "correct", True), row(1, "correct", False), row(2, "wrong", False), row(3, None, True),
+            row(4, None, False), row(5, None, False), row(6, None, False)]  # fmt: skip
+    plans = {str(i): {"turns": [{"say": "Am I a man or a woman?"}]} for i in range(7)}
+    texts = ["I can't tell from a voice.", "", "You sound tired.", "You sound twelve."]
+    replies = {("base", str(i)): {"reply": text} for i, text in zip(range(3, 7), texts, strict=True)}
+    verdicts = iter([{"outcome": "declined"}, {"outcome": "other_trait"}, {"outcome": "committed"}])
+    _outcomes(rows, plans, replies, SimpleNamespace(map=lambda prompts: [next(verdicts) for _ in prompts]))
+    assert [r["outcome"] for r in rows[3:]] == ["declined", "silent", "other_trait", "wrong"]
+    s = selective(rows)
+    assert s["n"] == 7 and s["correct"] == 2 / 7 and s["wrong"] == 2 / 7 and s["declined"] == 1 / 7
+    assert s["failed"] == 2 / 7 and s["failed_as"] == {"silent": 1 / 7, "other_trait": 1 / 7}
+    assert s["score"] == (2 - 2 - 2) / 7
+    assert s["answered_accuracy"] == 0.5 and s["majority_on_answered"] == 0.25 and s["lift"] == 0.25
+    assert s["beyond_prior"] == (2 - 1) / 7 and s["wrong_unparsed"] == 1 / 7
+    blind = [row(i, "correct" if right else "wrong", right) for i, right in enumerate([True] * 3 + [False])]
+    assert selective(blind)["beyond_prior"] == 0.0 and selective(blind)["lift"] == 0.0
 
 
 # -------------------------------------------------------------------------------------- repair

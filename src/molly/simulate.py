@@ -258,14 +258,33 @@ class Simulator:
         mimi.start_streaming(batch_size, cuda_graph)
 
     @torch.no_grad()
-    def run(self, prompt: Tensor, conversations: list[Conversation]) -> list[Simulated]:
-        """Simulate up to `batch_size` conversations after the aligned system `prompt[17, P]`."""
+    def run(
+        self,
+        prompt: Tensor,
+        conversations: list[Conversation],
+        voice_override: list[Tensor | None] | None = None,
+        mask_acoustic: list[bool] | None = None,
+    ) -> list[Simulated]:
+        """Simulate up to `batch_size` conversations after the aligned system `prompt[17, P]`.
+        Interventions per conversation: `voice_override` (a voice embedding z `[dim]` the model hears
+        instead of the user's, if it has a voice embedding) and `mask_acoustic` (the LM hears only the
+        user's semantic codebook; the grid keeps all of them)."""
         B, gen = self.batch_size, self.generator
         if not 0 < len(conversations) <= B:
             raise ValueError(f"expected 1..{B} conversations, got {len(conversations)}")
         gen.reset()
         self.mimi.reset_streaming()
         gen.prefill(prompt)
+        gen.voice_override = gen.voice_override_rows = None
+        if voice_override is not None and any(v is not None for v in voice_override) and gen.lm.voice is not None:
+            like = next(v for v in voice_override if v is not None)
+            gen.voice_override = torch.stack([like if v is None else v for v in voice_override]
+                                             + [like] * (B - len(voice_override))).to(self.device)  # fmt: skip
+            rows_ = [v is not None for v in voice_override] + [False] * (B - len(voice_override))
+            gen.voice_override_rows = torch.tensor(rows_, device=self.device)
+        masked = None
+        if mask_acoustic is not None and any(mask_acoustic):
+            masked = torch.tensor(list(mask_acoustic) + [False] * (B - len(mask_acoustic)), device=self.device)
         rows = [_Row(c, self.timing) for c in conversations]
         # Host staging buffers: refilled each frame after the previous frame's sync, so the async
         # copies out of them have completed.
@@ -280,8 +299,12 @@ class Simulator:
             for b, row in enumerate(rows):
                 pcm_[b], mode_[b], text_[b] = row.next()
             codes = self.mimi.encode_frame(pcm.to(self.device, non_blocking=True))
+            heard = codes
+            if masked is not None:  # (the semantic codebook 0 stays)
+                acoustic = masked[:, None] & (torch.arange(codes.shape[-1], device=codes.device) > 0)
+                heard = torch.where(acoustic, -1, codes)
             out = gen.step(
-                codes,
+                heard,
                 text.to(self.device, non_blocking=True),
                 text_mode=mode.to(self.device, non_blocking=True),
                 user_pcm=pcm_,

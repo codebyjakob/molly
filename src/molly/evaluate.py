@@ -51,8 +51,8 @@ from .lora import lora_disabled, lora_layers
 from .loss import duplex_loss
 from .prompts import DEFAULT_ROLE, build_system_prompt, wrap_system_tags
 from .simulate import Conversation, Simulated, Simulator, Timing, Turn
-from .speaker_encoders import FRAME, WavLM
 from .tts import TTSJob, synthesize
+from .voice.encoders import WavLMSV
 
 OPENAUDIOBENCH = "baichuan-inc/OpenAudioBench"
 QA_SETS = ("llama_questions", "web_questions", "trivia_qa")
@@ -141,9 +141,9 @@ def loss_and_drift(lm: DuplexLM, data, batches: int = 64, seq_len: int = 1024, s
     drift = bool(lora_layers(lm))
     semantic_head = lambda h: lm.depth.heads(h[None])[0]  # depth step 0
     for _ in range(batches):
-        batch = data.sample(1, seq_len, rng, None if lm.speaker is None else lm.speaker.source).to(lm.device)
+        batch = data.sample(1, seq_len, rng, None if lm.voice is None else lm.voice.source).to(lm.device)
         with torch.autocast(lm.device.type, torch.bfloat16, enabled=lm.device.type == "cuda"):
-            tuned = lm(batch.codes, batch.loss_mask, steps, batch.prompt, batch.speaker)
+            tuned = lm(batch.codes, batch.loss_mask, steps, batch.prompt, batch.voice)
             loss = duplex_loss(lm, tuned)
             for name in ("text", "agent_semantic", "agent_acoustic"):
                 sums[name] += getattr(loss, name).item() / batches
@@ -238,16 +238,13 @@ def decode_agent(mimi, sim: Simulated) -> np.ndarray:
 
 
 class XVectors:
-    """Unit WavLM x-vectors of whole clips (the `wavlm` speaker encoder's model), for speaker similarity."""
+    """Unit WavLM x-vectors of whole 16 kHz clips, for speaker similarity."""
 
     def __init__(self, device: str = "cuda") -> None:
-        self.wavlm, self.device = WavLM(), device
+        self.wavlm, self.device = WavLMSV(), device
 
-    @torch.no_grad()
     def __call__(self, wav16k: np.ndarray) -> torch.Tensor:
-        if (missing := WavLM.MIN_FRAMES * FRAME - len(wav16k)) > 0:
-            wav16k = np.pad(wav16k, (0, missing))
-        return self.wavlm.embed_clips(torch.from_numpy(wav16k).float().to(self.device)[None])[0].cpu()
+        return self.wavlm(torch.from_numpy(wav16k).float().to(self.device)[None])[0].cpu()
 
 
 def speech_quality(
@@ -426,7 +423,7 @@ def evaluate(cfg: EvalConfig) -> dict:
         return judge_her(cfg)
     # Inputs first: the TTS needs the GPU before the LM takes it.
     qa = {name: load_spoken_qa(name, cfg.qa_limit) for name in QA_SETS} if tasks & {"qa", "duplex", "speech"} else {}
-    roles = "roles" in tasks and cfg.llm and cfg.adapter
+    roles = "roles" in tasks and cfg.adapter  # (judged here with `llm`, or later with `--tasks her`)
     role_audio = _role_audio(out, load_spoken_qa(QA_SETS[0], 1)[0]) if roles else []
     mimi, tokenizer = None, None
     if qa or role_audio or cfg.full_duplex_bench:
@@ -451,17 +448,23 @@ def evaluate(cfg: EvalConfig) -> dict:
             for name, pairs in heard.items():
                 report[name]["speech"]["her"] = her_rate(llm, pairs)
     if role_replies.keys() == {"finetuned", "base"}:
-        report["roles"] = judge_roles(llm, role_replies, cfg.seed)
+        (out / "roles.json").write_text(json.dumps(role_replies))
+        if llm:
+            report["roles"] = judge_roles(llm, role_replies, cfg.seed)
     (out / "general.json").write_text(json.dumps(report, indent=1))
     return report
 
 
 def judge_her(cfg: EvalConfig) -> dict:
-    """HER for the replies a finished `speech` run saved in `cfg.out`; updates its `general.json`."""
+    """HER for the replies a finished `speech` run saved in `cfg.out`, and the role win rate if it
+    saved role replies (`roles.json`); updates its `general.json`."""
     out = Path(cfg.out)
     report = json.loads((out / "general.json").read_text())
     llm = LLM(cfg.llm_model, cache=out / "llm.jsonl", base_url=cfg.llm_base_url)
-    for name, pairs in json.loads((out / "heard.json").read_text()).items():
-        report[name]["speech"]["her"] = her_rate(llm, pairs)
+    if (out / "heard.json").exists():
+        for name, pairs in json.loads((out / "heard.json").read_text()).items():
+            report[name]["speech"]["her"] = her_rate(llm, pairs)
+    if (out / "roles.json").exists():
+        report["roles"] = judge_roles(llm, json.loads((out / "roles.json").read_text()), report["config"]["seed"])
     (out / "general.json").write_text(json.dumps(report, indent=1))
     return report
