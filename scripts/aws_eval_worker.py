@@ -193,6 +193,23 @@ def main() -> None:
             tmp_clips.unlink(missing_ok=True)
 
         print(f"=== [{worker_id}] Bootstrap complete in {(time.monotonic() - t_all)/60:.1f} min ===", flush=True)
+        if need_v3 and need_clips:
+            zs_gold = ROOT / "data/voice-v3/eval/zeroshot_gold.json"
+            zs_plans = next(
+                (p for p in (ROOT / "data/voice-v3/eval/plans.jsonl", ROOT / "runs/voice-v3/eval/voice/speaker/plans.jsonl") if p.exists()),
+                None,
+            )
+            zs_prof = ROOT / "data/voice-v4/profiles.jsonl"
+            if not zs_gold.exists() and zs_plans is not None:
+                try:
+                    run(
+                        f"{sys.executable} scripts/score_zeroshot_v3.py --extract-gold --clips-root data/clips_root "
+                        f"--plans {zs_plans} --profiles {zs_prof} --gold {zs_gold}",
+                        cwd=ROOT,
+                    )
+                    upload_tar(zs_gold, "results_v2/v3_zeroshot_gold.json")
+                except Exception as e:
+                    print(f"[warn] zeroshot gold extraction skipped: {e}", flush=True)
         upload_log(worker_id)
 
         # Run each assigned job sequentially on this GPU

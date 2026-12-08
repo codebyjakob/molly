@@ -65,21 +65,26 @@ def measure_f0_iqr_st(wav_path: Path) -> float | None:
 
 
 def extract_gold(clips_root: Path, plans_path: Path, profiles_path: Path, out_path: Path, n_train_ref: int = 600) -> None:
+    from molly.speaker.corpora import clip_path
+
     rng = np.random.default_rng(0)
     train_clips, all_clips = [], []
-    for ln in profiles_path.read_text().splitlines():
-        if not ln.strip():
-            continue
-        r = json.loads(ln)
-        all_clips.append(r["clip"])
-        if r.get("split") == "train":
-            train_clips.append(r["clip"])
+    if profiles_path.exists():
+        for ln in profiles_path.read_text().splitlines():
+            if not ln.strip():
+                continue
+            r = json.loads(ln)
+            all_clips.append(r["clip"])
+            if r.get("split") == "train":
+                train_clips.append(r["clip"])
     rng.shuffle(train_clips)
     rng.shuffle(all_clips)
     ref_iqrs = []
     for pool in (train_clips, all_clips):
         for rel in pool:
-            p = clips_root / rel
+            p = clip_path(clips_root, rel)
+            if not p.exists():
+                p = clips_root / rel
             if not p.exists():
                 continue
             val = measure_f0_iqr_st(p)
@@ -92,15 +97,19 @@ def extract_gold(clips_root: Path, plans_path: Path, profiles_path: Path, out_pa
     plans = [json.loads(ln) for ln in plans_path.read_text().splitlines() if ln.strip()]
     zs = [p for p in plans if p.get("condition") == "zeroshot"]
     if len(ref_iqrs) < 20:
-        # Final fallback: measure all existing wavs inside clips_root
-        for wav_p in sorted(clips_root.rglob("*.wav"))[:n_train_ref]:
+        # Final fallback: measure all existing flac/wav clips inside clips_root
+        cands = list(clips_root.rglob("*.flac")) + list(clips_root.rglob("*.wav"))
+        rng.shuffle(cands)
+        for wav_p in cands[:n_train_ref]:
             val = measure_f0_iqr_st(wav_p)
             if val is not None:
                 ref_iqrs.append(val)
     lo, hi = (float(x) for x in np.percentile(ref_iqrs, [33.333, 66.667]))
     items = {}
     for p in zs:
-        wav_p = clips_root / p["clip"]
+        wav_p = clip_path(clips_root, p["clip"])
+        if not wav_p.exists():
+            wav_p = clips_root / p["clip"]
         iqr = measure_f0_iqr_st(wav_p) if wav_p.exists() else None
         if iqr is None:
             label = None

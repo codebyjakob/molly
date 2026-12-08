@@ -134,7 +134,7 @@ def bootstrap() -> None:
         try:
             run(
                 f"python3 scripts/score_zeroshot_v3.py --extract-gold --clips-root data/clips_root "
-                f"--plans {zs_plans} --profiles data/voice-v4/profiles.jsonl --out data/voice-v3/eval/zeroshot_gold.json",
+                f"--plans {zs_plans} --profiles data/voice-v4/profiles.jsonl --gold data/voice-v3/eval/zeroshot_gold.json",
                 cwd=ROOT,
             )
             upload_tar(zs_gold, "v3_zeroshot_gold.json")
