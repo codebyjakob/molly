@@ -66,28 +66,38 @@ def measure_f0_iqr_st(wav_path: Path) -> float | None:
 
 def extract_gold(clips_root: Path, plans_path: Path, profiles_path: Path, out_path: Path, n_train_ref: int = 600) -> None:
     rng = np.random.default_rng(0)
-    train_clips = []
+    train_clips, all_clips = [], []
     for ln in profiles_path.read_text().splitlines():
         if not ln.strip():
             continue
         r = json.loads(ln)
+        all_clips.append(r["clip"])
         if r.get("split") == "train":
             train_clips.append(r["clip"])
     rng.shuffle(train_clips)
-    train_iqrs = []
-    for rel in train_clips:
-        p = clips_root / rel
-        if not p.exists():
-            continue
-        val = measure_f0_iqr_st(p)
-        if val is not None:
-            train_iqrs.append(val)
-        if len(train_iqrs) >= n_train_ref:
+    rng.shuffle(all_clips)
+    ref_iqrs = []
+    for pool in (train_clips, all_clips):
+        for rel in pool:
+            p = clips_root / rel
+            if not p.exists():
+                continue
+            val = measure_f0_iqr_st(p)
+            if val is not None:
+                ref_iqrs.append(val)
+            if len(ref_iqrs) >= n_train_ref:
+                break
+        if len(ref_iqrs) >= 50:
             break
-    lo, hi = (float(x) for x in np.percentile(train_iqrs, [33.333, 66.667]))
-
     plans = [json.loads(ln) for ln in plans_path.read_text().splitlines() if ln.strip()]
     zs = [p for p in plans if p.get("condition") == "zeroshot"]
+    if len(ref_iqrs) < 20:
+        # Final fallback: measure all existing wavs inside clips_root
+        for wav_p in sorted(clips_root.rglob("*.wav"))[:n_train_ref]:
+            val = measure_f0_iqr_st(wav_p)
+            if val is not None:
+                ref_iqrs.append(val)
+    lo, hi = (float(x) for x in np.percentile(ref_iqrs, [33.333, 66.667]))
     items = {}
     for p in zs:
         wav_p = clips_root / p["clip"]
@@ -109,7 +119,7 @@ def extract_gold(clips_root: Path, plans_path: Path, profiles_path: Path, out_pa
             "gold": label,
         }
     out = {
-        "train_n": len(train_iqrs),
+        "ref_n": len(ref_iqrs),
         "iqr_edges_st": [round(lo, 4), round(hi, 4)],
         "counts": dict(Counter(v["gold"] for v in items.values())),
         "items": items,

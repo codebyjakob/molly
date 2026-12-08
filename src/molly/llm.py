@@ -272,10 +272,10 @@ class LLM:
             self._charge(prompt_tokens or 0, max(0, reported_output if output is None else output))
         return (reply.choices[0].message.content or "") if reply.choices else ""
 
-    def _refresh_token(self) -> None:
-        """A fresh gcloud access token for the clients every 30 min (tokens last an hour)."""
+    def _refresh_token(self, force: bool = False) -> None:
+        """A fresh gcloud access token for the clients every 30 min (or immediately on 401)."""
         with self._lock:
-            if time.time() - self._token_time > 1800:
+            if force or time.time() - self._token_time > 1800:
                 token = _gcloud_token()
                 for client in self.clients:
                     client.api_key = token
@@ -296,6 +296,13 @@ class LLM:
             try:
                 return create(model=self.model, **kwargs)
             except Exception as e:
+                if self.google_cloud and (
+                    "authentication" in type(e).__name__.lower() or "401" in str(e) or "UNAUTHENTICATED" in str(e)
+                ):
+                    self._refresh_token(force=True)
+                    if wait is not None:
+                        time.sleep(2.0)
+                        continue
                 if wait is None or not (
                     isinstance(e, self._rate_limited) or "timeout" in type(e).__name__.lower() or "connection" in type(e).__name__.lower()
                 ):

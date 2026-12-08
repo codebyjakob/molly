@@ -152,6 +152,7 @@ def main() -> None:
     ap.add_argument("--eval-pillars", type=str, default="v4,interpret")
     ap.add_argument("--eval-bs", type=int, default=32)
     ap.add_argument("--skip-train", action="store_true")
+    ap.add_argument("--max-minutes", type=float, default=0.0, help="Pause & upload resumable ckpt after N min")
     ap.add_argument("--results-prefix", type=str, default="results_v2")
     args = ap.parse_args()
 
@@ -163,11 +164,38 @@ def main() -> None:
         t_run = time.perf_counter()
         if not args.skip_train:
             print(f"\n================ [COLAB TRAIN: {name}] ================", flush=True)
+            # Auto-resume from resumable checkpoint on HF bucket if one exists
+            ckpt_tar = STAGE / f"ckpt_{name}.tar"
+            rc_ck = subprocess.run(
+                f"hf buckets cp {BUCKET}/{args.results_prefix}/ckpt_{name}.tar {ckpt_tar}",
+                shell=True,
+                cwd=str(ROOT),
+                env=os.environ,
+            ).returncode
+            if rc_ck == 0 and ckpt_tar.exists():
+                run(f"tar -xf {ckpt_tar} -C {ROOT}", cwd=ROOT)
+                ckpt_tar.unlink(missing_ok=True)
+            mm_flag = f" --max-minutes {args.max_minutes}" if args.max_minutes > 0 else ""
             run(
                 f"python3 scripts/run_v4_matrix.py --runs {name} --profile a100 --steps {args.steps} "
-                f"--batch-size {args.train_bs} --grad-accum {args.train_ga} --out-root runs/voice-v4/matrix_v2",
+                f"--batch-size {args.train_bs} --grad-accum {args.train_ga} --out-root runs/voice-v4/matrix_v2{mm_flag}",
                 cwd=ROOT,
             )
+            run_dir = ROOT / f"runs/voice-v4/matrix_v2/{name}"
+            import torch as _t
+            cur_step = int(_t.load(run_dir / "state.pt", map_location="cpu", weights_only=False).get("step", 0)) if (run_dir / "state.pt").exists() else args.steps
+            if cur_step < args.steps:
+                ck_paths = [
+                    f"runs/voice-v4/matrix_v2/{name}/adapter.safetensors",
+                    f"runs/voice-v4/matrix_v2/{name}/config.json",
+                    f"runs/voice-v4/matrix_v2/{name}/state.pt",
+                ]
+                ck_existing = [p for p in ck_paths if (ROOT / p).exists()]
+                run(f"tar -cf {ckpt_tar} " + " ".join(ck_existing), cwd=ROOT)
+                upload_tar(ckpt_tar, f"{args.results_prefix}/ckpt_{name}.tar")
+                ckpt_tar.unlink(missing_ok=True)
+                print(f"=== [{name}] PAUSED AT STEP {cur_step}/{args.steps} & UPLOADED RESUMABLE CKPT ===", flush=True)
+                continue
             paths = [
                 f"runs/voice-v4/matrix_v2/{name}/adapter.safetensors",
                 f"runs/voice-v4/matrix_v2/{name}/config.json",
