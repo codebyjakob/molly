@@ -417,7 +417,10 @@ def extract_qualitative(
     v4_items: dict[str, dict[str, dict[str, dict]]],
 ) -> dict:
     """Select clean side-by-side contrasting pairs, counterfactual swaps, and unhearable abstentions."""
-    models = [m for m in ("base", "lora_only", "gated_film", "speaker_kv_m8_s0", "speaker_kv_no_swap") if m in v4_items]
+    models = [
+        m for m in ("base", "lora_only", "gated_film", "speaker_kv_m8_s0", "speaker_kv_no_swap", "speaker_kv_plus_s2")
+        if m in v4_items
+    ]
     by_id = {p["id"]: p for p in plans}
     out: dict = {"contrasting_pairs": [], "counterfactual_swaps": [], "unhearable_abstentions": []}
 
@@ -652,7 +655,7 @@ def main() -> None:
         v3_outcomes["speaker_kv_m8_v1"] = load_v3_outcomes(v1_op, "finetuned")
 
     print("\n=== PAIRED BOOTSTRAP (voice-v3, speaker-clustered, N=2000) ===")
-    for anchor in ("speaker_kv_m8_s0", "speaker_kv_no_swap", "speaker_kv_plus_s0", "speaker_kv_plus_s1", "speaker_kv_plus_cal"):
+    for anchor in ("speaker_kv_m8_s0", "speaker_kv_no_swap", "speaker_kv_plus_s1", "speaker_kv_plus_s2"):
         if anchor not in v3_outcomes:
             continue
         a_rows = v3_outcomes[anchor]
@@ -743,7 +746,7 @@ def main() -> None:
             v4_items[name] = items
 
     print("\n=== PAIRED BOOTSTRAP (VoicePersonalize-V4, speaker/pair-clustered, N=2000) ===")
-    for anchor in ("speaker_kv_m8_s0", "speaker_kv_no_swap", "speaker_kv_plus_s0", "speaker_kv_plus_s1", "speaker_kv_plus_cal"):
+    for anchor in ("speaker_kv_m8_s0", "speaker_kv_no_swap", "speaker_kv_plus_s1", "speaker_kv_plus_s2"):
         if anchor not in v4_items:
             continue
         ia = v4_items[anchor]
