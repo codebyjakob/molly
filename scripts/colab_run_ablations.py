@@ -177,17 +177,45 @@ def main() -> None:
                     continue
                 if not adapter.exists():
                     fetch_and_unpack(f"{args.results_prefix}/train_{name}.tar", adapter)
+                if pillar == "v3":
+                    part_tar = STAGE / f"partial_{tag}.tar"
+                    if f"partial_{tag}.tar" in existing_hf:
+                        rc_p = subprocess.run(
+                            f"hf buckets cp {BUCKET}/{args.results_prefix}/partial_{tag}.tar {part_tar}",
+                            shell=True,
+                            cwd=str(ROOT),
+                            env=os.environ,
+                        ).returncode
+                        if rc_p == 0 and part_tar.exists():
+                            run(f"tar -xf {part_tar} -C {ROOT}", cwd=ROOT)
+                            part_tar.unlink(missing_ok=True)
                 t_ev = time.perf_counter()
+                mm_flag = f" --max-minutes {args.max_minutes}" if (pillar == "v3" and args.max_minutes > 0) else ""
                 run(
                     f"python3 scripts/eval_v4_suite.py --adapter {adapter} --out {out} "
-                    f"--mode play --pillars {pillar} --batch-size {args.eval_bs}",
+                    f"--mode play --pillars {pillar} --batch-size {args.eval_bs}{mm_flag}",
                     cwd=ROOT,
                 )
-                tar_path = STAGE / f"{tag}.tar"
-                run(f"tar -cf {tar_path} {out}", cwd=ROOT)
-                upload_tar(tar_path, f"{args.results_prefix}/{tag}.tar")
-                tar_path.unlink(missing_ok=True)
-                print(f"=== [{name}] EVAL ({pillar}) DONE in {(time.perf_counter() - t_ev)/60:.1f} min ===", flush=True)
+                is_partial = False
+                if pillar == "v3":
+                    rep_f = ROOT / out / "v3/replies.jsonl"
+                    n_ft = 0
+                    if rep_f.exists():
+                        import json as _json
+                        n_ft = sum(1 for ln in rep_f.read_text().splitlines() if ln.strip() and _json.loads(ln).get("variant") == "finetuned")
+                    if n_ft < 2732:
+                        is_partial = True
+                        tar_path = STAGE / f"partial_{tag}.tar"
+                        run(f"tar -cf {tar_path} {out}", cwd=ROOT)
+                        upload_tar(tar_path, f"{args.results_prefix}/partial_{tag}.tar")
+                        tar_path.unlink(missing_ok=True)
+                        print(f"=== [{name}] EVAL (v3) PAUSED AT {n_ft}/2732 & UPLOADED PARTIAL in {(time.perf_counter() - t_ev)/60:.1f} min ===", flush=True)
+                if not is_partial:
+                    tar_path = STAGE / f"{tag}.tar"
+                    run(f"tar -cf {tar_path} {out}", cwd=ROOT)
+                    upload_tar(tar_path, f"{args.results_prefix}/{tag}.tar")
+                    tar_path.unlink(missing_ok=True)
+                    print(f"=== [{name}] EVAL ({pillar}) DONE in {(time.perf_counter() - t_ev)/60:.1f} min ===", flush=True)
 
     names = [x.strip() for x in args.runs.split(",") if x.strip()]
     for name in names:
