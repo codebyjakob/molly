@@ -22,7 +22,7 @@ LEDGER = Path("runs/voice-v4/aws_spend_ledger.jsonl")
 HARD_CAP_USD = 40.00
 HOURLY_RATE_CONSERVATIVE = {
     ("g6e.xlarge", "ondemand"): 1.88,
-    ("g6e.xlarge", "spot"): 1.45,
+    ("g6e.xlarge", "spot"): 1.70,
     ("g6e.2xlarge", "ondemand"): 2.24,
     ("g6e.2xlarge", "spot"): 1.65,
     ("g6.xlarge", "ondemand"): 0.81,

@@ -250,17 +250,23 @@ def load_v4_item_scores(
     return {"personalize": personalize, "pairs": pairs, "swaps": swaps, "abstention": abstention}
 
 
+def _layer_mean(d: dict[str, float], layers: tuple[int, ...]) -> float | None:
+    vals = [float(d[str(l)]) for l in layers if str(l) in d]
+    return round(float(np.mean(vals)), 4) if vals else None
+
+
 def summarize_interpret() -> dict:
-    sources = {
-        "speaker_kv_m8_v1": EVAL_V1 / "speaker_kv_m8_s0/interpret.json",
-        "speaker_kv_m8_s0": EVAL_V2 / "speaker_kv_m8_s0/interpret.json",
-        "speaker_kv_m8_s1": EVAL_V2 / "speaker_kv_m8_s1/interpret.json",
-        "speaker_kv_m8_s2": EVAL_V2 / "speaker_kv_m8_s2/interpret.json",
-        "speaker_kv_no_swap": EVAL_V2 / "speaker_kv_no_swap/interpret.json",
-        "speaker_kv_m1": EVAL_V2 / "speaker_kv_m1/interpret.json",
-    }
+    sources: list[tuple[str, Path]] = [("speaker_kv_m8_v1", EVAL_V1 / "speaker_kv_m8_s0/interpret.json")]
+    for name in (
+        "speaker_kv_m8_s0", "speaker_kv_m8_s1", "speaker_kv_m8_s2",
+        "speaker_kv_m1", "speaker_kv_no_swap", "speaker_kv_no_prealign",
+        "speaker_kv_late_only", "speaker_kv_ssl_phys",
+        "speaker_kv_plus_s0", "speaker_kv_plus_s1", "speaker_kv_plus_s2",
+        "speaker_kv_plus_cal", "speaker_kv_mask_swap",
+    ):
+        sources.append((name, EVAL_V2 / name / "interpret.json"))
     out = {}
-    for name, p in sources.items():
+    for name, p in sources:
         if not p.exists():
             continue
         d = json.loads(p.read_text())
@@ -269,20 +275,25 @@ def summarize_interpret() -> dict:
             k: {
                 "speaker_mass": round(v["speaker_mass_total"], 4),
                 "null_mass": round(v["null_mass"], 4),
-                "early_6_12": round(float(np.mean([v["by_layer_speaker_mass"][str(l)] for l in (6, 8, 10, 12)])), 4),
-                "mid_14_20": round(float(np.mean([v["by_layer_speaker_mass"][str(l)] for l in (14, 16, 18, 20)])), 4),
-                "late_22_28": round(float(np.mean([v["by_layer_speaker_mass"][str(l)] for l in (22, 24, 26, 28)])), 4),
+                "early_6_12": _layer_mean(v["by_layer_speaker_mass"], (6, 8, 10, 12)),
+                "mid_14_20": _layer_mean(v["by_layer_speaker_mass"], (14, 16, 18, 20)),
+                "late_22_31": _layer_mean(v["by_layer_speaker_mass"], (22, 24, 26, 28, 31)),
             }
             for k, v in ar["datasets"].items()
         }
         gates = ar.get("gate_abs_by_layer", {})
+        pers_m = ds_mass.get("personalize", {}).get("speaker_mass")
+        norm_m = ds_mass.get("normal", {}).get("speaker_mass")
+        repl_m = ds_mass.get("replay", {}).get("speaker_mass")
         rec = {
             "tokens": ar["tokens"],
             "datasets": ds_mass,
+            "routing_ratio_pers_over_norm": round(pers_m / norm_m, 2) if (pers_m and norm_m) else None,
+            "routing_ratio_pers_over_repl": round(pers_m / repl_m, 2) if (pers_m and repl_m) else None,
             "gate_abs_mean": round(float(np.mean(list(gates.values()))), 4) if gates else None,
-            "gate_abs_early_6_12": round(float(np.mean([gates[str(l)] for l in (6, 8, 10, 12)])), 4) if gates else None,
-            "gate_abs_late_22_28": round(float(np.mean([gates[str(l)] for l in (22, 24, 26, 28)])), 4) if gates else None,
-            "gate_abs_layer28": round(float(gates.get("28", 0.0)), 4) if gates else None,
+            "gate_abs_early_6_12": _layer_mean(gates, (6, 8, 10, 12)),
+            "gate_abs_late_22_31": _layer_mean(gates, (22, 24, 26, 28, 31)),
+            "gate_abs_layer28": round(float(gates["28"]), 4) if "28" in gates else None,
             "null_bias_mean": round(float(np.mean(list(ar.get("null_bias_by_layer", {}).values()))), 4),
         }
         if "causal_aspect_ablation" in d:
@@ -294,11 +305,22 @@ def summarize_interpret() -> dict:
     return out
 
 
+def _pick_metric(s: dict, stem: str) -> float | None:
+    for suffix in ("/reply", "/words", "/text"):
+        v = s.get(f"{stem}{suffix}")
+        if v is not None:
+            return round(float(v), 4)
+    return None
+
+
 def summarize_diagnostics() -> dict:
     out = {}
     for name in (
-        "speaker_kv_m8_s0", "speaker_kv_m8_s1", "speaker_kv_m8_s2",
-        "speaker_kv_m1", "speaker_kv_no_swap", "gated_film", "lora_only", "layer0_input",
+        "lora_only", "layer0_input", "gated_film",
+        "speaker_kv_m1", "speaker_kv_m8_s0", "speaker_kv_m8_s1", "speaker_kv_m8_s2",
+        "speaker_kv_no_swap", "speaker_kv_no_prealign", "speaker_kv_late_only", "speaker_kv_ssl_phys",
+        "speaker_kv_plus_s0", "speaker_kv_plus_s1", "speaker_kv_plus_s2",
+        "speaker_kv_plus_cal", "speaker_kv_mask_swap",
     ):
         p = MATRIX_V2 / name / "diagnose.json"
         if not p.exists():
@@ -309,12 +331,15 @@ def summarize_diagnostics() -> dict:
             if split in d:
                 s = d[split]
                 rec[split] = {
-                    "nll_own": round(s.get("nll_own", 0.0), 4) if s.get("nll_own") is not None else None,
-                    "d_swap": round(s.get("d_swap", 0.0), 4) if s.get("d_swap") is not None else None,
-                    "d_zero": round(s.get("d_zero", 0.0), 4) if s.get("d_zero") is not None else None,
-                    "purity": round(s.get("purity", 0.0), 4) if s.get("purity") is not None else None,
-                    "drift": round(s.get("drift", 0.0), 4) if s.get("drift") is not None else None,
-                    "gate_abs": round(s.get("gate_abs", 0.0), 4) if s.get("gate_abs") is not None else None,
+                    "nll_own": _pick_metric(s, "nll_own"),
+                    "nll_base": _pick_metric(s, "nll_base"),
+                    "d_swap": _pick_metric(s, "delta_swap"),
+                    "d_zero": _pick_metric(s, "delta_zeroed"),
+                    "d_masked": _pick_metric(s, "delta_masked"),
+                    "drift": _pick_metric(s, "drift"),
+                    "gate_abs": _pick_metric(s, "gate"),
+                    "informative_share": round(float(s["informative_share"]), 4) if s.get("informative_share") is not None else None,
+                    "top_excess_tokens": [t[0] for t in s.get("top_excess", [])[:6]],
                 }
         out[name] = rec
     return out
@@ -327,12 +352,39 @@ def summarize_general() -> dict:
         b = json.loads(s0_p.read_text()).get("base")
         if b:
             out["base"] = _fmt_general(b, None)
-    for name in ("speaker_kv_m8_s0", "gated_film", "lora_only", "layer0_input", "speaker_kv_no_swap"):
+    for name in (
+        "lora_only", "layer0_input", "gated_film",
+        "speaker_kv_m8_s0", "speaker_kv_no_swap",
+        "speaker_kv_plus_s0", "speaker_kv_plus_cal",
+    ):
         p = EVAL_V2 / name / "general/general.json"
         if p.exists():
             d = json.loads(p.read_text())
             out[name] = _fmt_general(d["finetuned"], d.get("loss"))
     return out
+
+
+def summarize_bench() -> dict:
+    out = {}
+    for p in sorted(Path("runs/voice-v4").glob("bench_*.json")):
+        name = p.stem.removeprefix("bench_")
+        d = json.loads(p.read_text())
+        a, u = d["all"], d["updates"]
+        out[name] = {
+            "frames": a["frames"],
+            "all_p50_ms": round(a["p50_ms"], 2),
+            "all_p95_ms": round(a["p95_ms"], 2),
+            "all_p99_ms": round(a["p99_ms"], 2),
+            "updates_p50_ms": round(u["p50_ms"], 2),
+            "updates_p95_ms": round(u["p95_ms"], 2),
+            "rtf_p50": round(a["p50_ms"] / 80.0, 3),
+        }
+    return out
+
+
+def summarize_zeroshot() -> dict:
+    p = Path("runs/voice-v4/zeroshot_expressiveness.json")
+    return json.loads(p.read_text()) if p.exists() else {}
 
 
 def _fmt_general(m: dict, loss: dict | None) -> dict:
@@ -480,14 +532,43 @@ def extract_qualitative(
     return out
 
 
+def _three_seed_stats(summary: dict[str, dict], keys: tuple[str, ...], fields: tuple[str, ...]) -> dict:
+    rows = [summary[k] for k in keys if k in summary]
+    if len(rows) < 2:
+        return {}
+    out = {}
+    for f in fields:
+        vals = [r[f] for r in rows if r.get(f) is not None]
+        if len(vals) >= 2:
+            out[f] = {
+                "n": len(vals),
+                "mean": round(float(np.mean(vals)), 4),
+                "std": round(float(np.std(vals, ddof=1)), 4),
+                "values": [round(float(v), 4) for v in vals],
+            }
+    return out
+
+
+ALL_MATRIX_MODELS = (
+    "lora_only", "layer0_input", "gated_film",
+    "speaker_kv_m1", "speaker_kv_m8_s0", "speaker_kv_m8_s1", "speaker_kv_m8_s2",
+    "speaker_kv_no_swap", "speaker_kv_no_prealign", "speaker_kv_late_only", "speaker_kv_ssl_phys",
+    "speaker_kv_plus_s0", "speaker_kv_plus_s1", "speaker_kv_plus_s2",
+    "speaker_kv_plus_cal", "speaker_kv_mask_swap",
+)
+
+
 def main() -> None:
     report: dict = {
         "v3_summary": {},
+        "v3_three_seed": {},
         "paired_tests_v3": {},
         "v4_summary": {},
         "v4_three_seed": {},
         "paired_tests_v4": {},
+        "zeroshot_expressiveness": {},
         "general": {},
+        "bench": {},
         "interpret": {},
         "diagnostics": {},
     }
@@ -501,10 +582,7 @@ def main() -> None:
         ("M5_FiLM_v2_legacy", Path("runs/voice-v3/eval/voice-speaker-v2/speaker/speaker.json"), "finetuned"),
         ("speaker_kv_m8_v1", EVAL_V1 / "speaker_kv_m8_s0/v3/speaker.json", "finetuned"),
     ]
-    for name in (
-        "speaker_kv_m8_s0", "speaker_kv_m8_s1", "speaker_kv_m8_s2",
-        "speaker_kv_m1", "speaker_kv_no_swap", "gated_film", "lora_only", "layer0_input",
-    ):
+    for name in ALL_MATRIX_MODELS:
         p = EVAL_V2 / name / "v3/speaker.json"
         if p.exists():
             v3_sources.append((name, p, "finetuned"))
@@ -543,13 +621,26 @@ def main() -> None:
             f"PersT/P={rec['pers_tailored'] or 0:.3f}/{rec['pers_presumptuous'] or 0:.3f} StL={rec['stereo_leakage'] or 0:.3f}"
         )
 
+    report["v3_three_seed"]["speaker_kv_m8"] = _three_seed_stats(
+        report["v3_summary"],
+        ("speaker_kv_m8_s0", "speaker_kv_m8_s1", "speaker_kv_m8_s2"),
+        ("all_score", "lift", "answered_acc", "acoustic_score", "metadata_score", "describe_precision", "paraling_acc", "swap_weak_follow", "stereo_leakage", "normal_leakage"),
+    )
+    report["v3_three_seed"]["speaker_kv_plus"] = _three_seed_stats(
+        report["v3_summary"],
+        ("speaker_kv_plus_s0", "speaker_kv_plus_s1", "speaker_kv_plus_s2"),
+        ("all_score", "lift", "answered_acc", "acoustic_score", "metadata_score", "describe_precision", "paraling_acc", "swap_weak_follow", "stereo_leakage", "normal_leakage"),
+    )
+
     # 2. Paired bootstrap on voice-v3
     v3_outcomes: dict[str, dict[str, dict]] = {}
     s0_out_p = EVAL_V2 / "speaker_kv_m8_s0/v3/outcomes.jsonl"
     if s0_out_p.exists():
         v3_outcomes["base"] = load_v3_outcomes(s0_out_p, "base")
         v3_outcomes["speaker_kv_m8_s0"] = load_v3_outcomes(s0_out_p, "finetuned")
-    for other in ("speaker_kv_m8_s1", "speaker_kv_m1", "speaker_kv_no_swap", "gated_film", "lora_only", "layer0_input"):
+    for other in ALL_MATRIX_MODELS:
+        if other in v3_outcomes:
+            continue
         op = EVAL_V2 / other / "v3/outcomes.jsonl"
         if op.exists():
             v3_outcomes[other] = load_v3_outcomes(op, "finetuned")
@@ -561,7 +652,7 @@ def main() -> None:
         v3_outcomes["speaker_kv_m8_v1"] = load_v3_outcomes(v1_op, "finetuned")
 
     print("\n=== PAIRED BOOTSTRAP (voice-v3, speaker-clustered, N=2000) ===")
-    for anchor in ("speaker_kv_m8_s0", "speaker_kv_no_swap"):
+    for anchor in ("speaker_kv_m8_s0", "speaker_kv_no_swap", "speaker_kv_plus_s0", "speaker_kv_plus_s1", "speaker_kv_plus_cal"):
         if anchor not in v3_outcomes:
             continue
         a_rows = v3_outcomes[anchor]
@@ -586,10 +677,7 @@ def main() -> None:
         ("base", EVAL_V1 / "base", "base"),
         ("speaker_kv_m8_v1", EVAL_V1 / "speaker_kv_m8_s0", "finetuned"),
     ]
-    for name in (
-        "speaker_kv_m8_s0", "speaker_kv_m8_s1", "speaker_kv_m8_s2",
-        "speaker_kv_m1", "speaker_kv_no_swap", "gated_film", "lora_only", "layer0_input",
-    ):
+    for name in ALL_MATRIX_MODELS:
         dpath = EVAL_V2 / name
         if (dpath / "v4_eval_finetuned.json").exists():
             v4_sources.append((name, dpath, "finetuned"))
@@ -633,19 +721,17 @@ def main() -> None:
             f"(u={rec['unhearable_abstained']:.2f}/hRef={rec['hearable_abstained']:.2f})"
         )
 
-    seeds = [report["v4_summary"][k] for k in ("speaker_kv_m8_s0", "speaker_kv_m8_s1", "speaker_kv_m8_s2") if k in report["v4_summary"]]
-    if len(seeds) == 3:
-        for field in (
-            "groundedness", "meta_groundedness", "ac_groundedness", "utility", "naturalness",
-            "presumptuous", "pair_contrast", "swap_flip", "swap_net", "abstain_f1",
-            "unhearable_abstained", "hearable_abstained",
-        ):
-            vals = [s[field] for s in seeds]
-            report["v4_three_seed"][field] = {
-                "mean": round(float(np.mean(vals)), 4),
-                "std": round(float(np.std(vals, ddof=1)), 4),
-                "values": [round(float(v), 4) for v in vals],
-            }
+    v4_seed_fields = (
+        "replied", "groundedness", "meta_groundedness", "ac_groundedness", "utility", "naturalness",
+        "presumptuous", "pair_contrast", "swap_flip", "swap_orig", "swap_net", "abstain_f1",
+        "unhearable_abstained", "hearable_correct", "hearable_abstained",
+    )
+    report["v4_three_seed"]["speaker_kv_m8"] = _three_seed_stats(
+        report["v4_summary"], ("speaker_kv_m8_s0", "speaker_kv_m8_s1", "speaker_kv_m8_s2"), v4_seed_fields
+    )
+    report["v4_three_seed"]["speaker_kv_plus"] = _three_seed_stats(
+        report["v4_summary"], ("speaker_kv_plus_s0", "speaker_kv_plus_s1", "speaker_kv_plus_s2"), v4_seed_fields
+    )
 
     # Reconstruct per-item V4 judgments & run speaker-clustered paired bootstrap
     plans = _read_jsonl(V4_PLANS)
@@ -657,11 +743,11 @@ def main() -> None:
             v4_items[name] = items
 
     print("\n=== PAIRED BOOTSTRAP (VoicePersonalize-V4, speaker/pair-clustered, N=2000) ===")
-    for anchor in ("speaker_kv_m8_s0", "speaker_kv_no_swap"):
+    for anchor in ("speaker_kv_m8_s0", "speaker_kv_no_swap", "speaker_kv_plus_s0", "speaker_kv_plus_s1", "speaker_kv_plus_cal"):
         if anchor not in v4_items:
             continue
         ia = v4_items[anchor]
-        for other in ("base", "lora_only", "layer0_input", "gated_film", "speaker_kv_m1", "speaker_kv_m8_v1", "speaker_kv_m8_s0", "speaker_kv_no_swap"):
+        for other in ("base", "speaker_kv_m8_v1") + ALL_MATRIX_MODELS:
             if other == anchor or other not in v4_items:
                 continue
             ib = v4_items[other]
@@ -687,27 +773,39 @@ def main() -> None:
                 f"SwapNet={swn['delta']:+.3f} (p={swn['p_two_sided']:.4f}) UnhAbs={uab['delta']:+.3f} (p={uab['p_two_sided']:.4f})"
             )
 
-    # 4. General full-duplex, Interpretability, Diagnostics
+    # 4. General full-duplex, Streaming Bench, Zero-shot Expressiveness, Interpretability, Diagnostics
     report["general"] = summarize_general()
+    report["bench"] = summarize_bench()
+    report["zeroshot_expressiveness"] = summarize_zeroshot()
     report["interpret"] = summarize_interpret()
     report["diagnostics"] = summarize_diagnostics()
 
     print("\n=== PILLAR 3a: GENERAL FULL-DUPLEX ===")
     for name, g in report["general"].items():
         print(
-            f"  {name:18s} | QA={g['qa_mean']:.4f} (L={g['qa_llama']:.3f} W={g['qa_web']:.3f} T={g['qa_trivia']:.3f}) "
+            f"  {name:20s} | QA={g['qa_mean']:.4f} (L={g['qa_llama']:.3f} W={g['qa_web']:.3f} T={g['qa_trivia']:.3f}) "
             f"| lat={g['latency_med_s']}s ovl={g['overlap']:.4f} | WER={g['wer']:.4f} OVRL={g['dnsmos_ovrl']:.4f} "
-            f"sim={g['speaker_sim']:.4f} HER={g['her']}"
+            f"sim={g['speaker_sim']:.4f} HER={g['her']} KL={g.get('kl_text')}"
+        )
+
+    print("\n=== STREAMING LATENCY BENCHMARK (80 ms real-time frame budget) ===")
+    for name, b in report["bench"].items():
+        print(
+            f"  {name:20s} | all P50={b['all_p50_ms']:.2f}ms P95={b['all_p95_ms']:.2f}ms (RTF={b['rtf_p50']:.3f}) "
+            f"| updates P50={b['updates_p50_ms']:.2f}ms P95={b['updates_p95_ms']:.2f}ms"
         )
 
     print("\n=== PILLAR 3b: MECHANISTIC INTERPRETABILITY ===")
     for name, it in report["interpret"].items():
         ds = it["datasets"]
+        ge = f"{it['gate_abs_early_6_12']:.3f}" if it["gate_abs_early_6_12"] is not None else "  n/a"
+        gl = f"{it['gate_abs_late_22_31']:.3f}" if it["gate_abs_late_22_31"] is not None else "  n/a"
+        g28 = f"{it['gate_abs_layer28']:.3f}" if it["gate_abs_layer28"] is not None else "  n/a"
         print(
-            f"  {name:18s} (M={it['tokens']}) | spk_mass: voice={ds['voice']['speaker_mass']:.3f} para={ds['paraling']['speaker_mass']:.3f} "
+            f"  {name:22s} (M={it['tokens']}) | spk_mass: voice={ds['voice']['speaker_mass']:.3f} para={ds['paraling']['speaker_mass']:.3f} "
             f"pers={ds['personalize']['speaker_mass']:.3f} norm={ds['normal']['speaker_mass']:.3f} "
             f"stereo={ds['stereo']['speaker_mass']:.3f} repl={ds['replay']['speaker_mass']:.3f} "
-            f"| gate(early/late/L28)={it['gate_abs_early_6_12']:.3f}/{it['gate_abs_late_22_28']:.3f}/{it['gate_abs_layer28']:.3f}"
+            f"| pers/norm={it['routing_ratio_pers_over_norm']}x | gate(e/l/L28)={ge}/{gl}/{g28}"
         )
 
     qual = extract_qualitative(plans, v4_items)
