@@ -119,12 +119,22 @@ def bootstrap() -> None:
     run("python3 scripts/make_v4_sample_weights.py", cwd=ROOT)
     # Extract zero-shot held-out expressiveness gold F0 IQR labels (~5s, once)
     zs_gold = ROOT / "data/voice-v3/eval/zeroshot_gold.json"
-    if not zs_gold.exists() and (ROOT / "runs/voice-v3/eval/voice/speaker/plans.jsonl").exists():
+    zs_plans = next(
+        (
+            p
+            for p in (
+                ROOT / "runs/voice-v3/eval/voice/speaker/plans.jsonl",
+                ROOT / "data/voice-v3/eval/plans.jsonl",
+            )
+            if p.exists()
+        ),
+        None,
+    )
+    if not zs_gold.exists() and zs_plans is not None:
         try:
             run(
-                "python3 scripts/score_zeroshot_v3.py --extract-gold --clips-root data/clips_root "
-                "--plans runs/voice-v3/eval/voice/speaker/plans.jsonl "
-                "--profiles data/voice-v4/profiles.jsonl --out data/voice-v3/eval/zeroshot_gold.json",
+                f"python3 scripts/score_zeroshot_v3.py --extract-gold --clips-root data/clips_root "
+                f"--plans {zs_plans} --profiles data/voice-v4/profiles.jsonl --out data/voice-v3/eval/zeroshot_gold.json",
                 cwd=ROOT,
             )
             upload_tar(zs_gold, "v3_zeroshot_gold.json")

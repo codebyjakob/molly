@@ -296,7 +296,7 @@ class DuplexLM(nn.Module):
     def compile_layers(self, **kwargs) -> None:
         """Regional `torch.compile`: every transformer layer's parallel `forward` (identical
         layers share one compiled graph, so this compiles in seconds, not minutes)."""
-        torch._dynamo.config.recompile_limit = max(32, torch._dynamo.config.recompile_limit)
+        torch._dynamo.config.recompile_limit = max(128, torch._dynamo.config.recompile_limit)
         kwargs.setdefault("dynamic", True)
         for layer in (*self.transformer.layers, *self.depth.transformer.layers):
             layer.compile(**kwargs)
