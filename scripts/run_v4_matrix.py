@@ -139,6 +139,20 @@ EXPERIMENTS: dict[str, ExpSpec] = {
         null_sparsity_weight=0.15,
         mask_abstain_swap=True,
     ),
+    # Round-2b Calibrated Pareto Sweet-Spot: Adaptive SpeakerKV+ with gentle null-sink sparsity (lambda=0.03),
+    # gentler abstention-masked swap (0.20), and standard codebook_dropout (0.45) to preserve voice mass while
+    # cutting non-voice mass and general KL.
+    "speaker_kv_plus_cal": ExpSpec(
+        "speaker_kv_plus_cal",
+        KV_PLUS_SPEC.replace("kv_null_bias=2.5", "kv_null_bias=2.0"),
+        PREALIGN_M8,
+        seed=0,
+        swap_weight=0.20,
+        swap_margin=0.15,
+        codebook_dropout=0.45,
+        null_sparsity_weight=0.03,
+        mask_abstain_swap=True,
+    ),
     # Diagnostic ablation isolating abstention-masked swap + dropout without query-conditioned null key
     "speaker_kv_mask_swap": ExpSpec(
         "speaker_kv_mask_swap",

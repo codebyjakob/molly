@@ -145,7 +145,8 @@ def bootstrap() -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--runs", required=True, help="Comma-separated run names in run_v4_matrix.py")
+    ap.add_argument("--runs", default="", help="Comma-separated run names in run_v4_matrix.py")
+    ap.add_argument("--eval-specs", default="", help="Semicolon-separated name:pillars specs (auto-skips if on HF)")
     ap.add_argument("--steps", type=int, default=1200)
     ap.add_argument("--train-bs", type=int, default=8)
     ap.add_argument("--train-ga", type=int, default=1)
@@ -158,6 +159,35 @@ def main() -> None:
 
     t_all = time.perf_counter()
     bootstrap()
+
+    if args.eval_specs:
+        existing_hf = subprocess.check_output(
+            f"hf buckets list {BUCKET.removeprefix('hf://buckets/')}/{args.results_prefix}",
+            shell=True,
+            text=True,
+        )
+        for spec in [s.strip() for s in args.eval_specs.split(";") if s.strip()]:
+            name, pil_str = spec.split(":", 1)
+            adapter = ROOT / f"runs/voice-v4/matrix_v2/{name}/adapter.safetensors"
+            out = f"runs/voice-v4/eval_v2/{name}"
+            for pillar in [p.strip() for p in pil_str.split(",") if p.strip()]:
+                tag = f"eval_{name}_{pillar}"
+                if f"{tag}.tar" in existing_hf:
+                    print(f"  [skip] {tag}.tar already on HF", flush=True)
+                    continue
+                if not adapter.exists():
+                    fetch_and_unpack(f"{args.results_prefix}/train_{name}.tar", adapter)
+                t_ev = time.perf_counter()
+                run(
+                    f"python3 scripts/eval_v4_suite.py --adapter {adapter} --out {out} "
+                    f"--mode play --pillars {pillar} --batch-size {args.eval_bs}",
+                    cwd=ROOT,
+                )
+                tar_path = STAGE / f"{tag}.tar"
+                run(f"tar -cf {tar_path} {out}", cwd=ROOT)
+                upload_tar(tar_path, f"{args.results_prefix}/{tag}.tar")
+                tar_path.unlink(missing_ok=True)
+                print(f"=== [{name}] EVAL ({pillar}) DONE in {(time.perf_counter() - t_ev)/60:.1f} min ===", flush=True)
 
     names = [x.strip() for x in args.runs.split(",") if x.strip()]
     for name in names:
